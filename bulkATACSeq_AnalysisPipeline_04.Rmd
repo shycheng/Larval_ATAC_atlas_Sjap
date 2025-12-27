@@ -1,0 +1,1123 @@
+# liftOver
+```{bash}
+liftOver bulk_peaksinfo.reNameChr.bed ~/app/msa_pipeline_modified_rules/results_20230417/chain/Schistosoma_japonicum.schistosoma_mansoni_refTarget.liftOver bulk_peaks.mapped.sj2sm.bed bulk_peaks.unmapped.sj2sm.bed -minMatch=0.5
+```
+
+
+```{r}
+out_dir <- "../../2.Results/Results_202410/orthCREs/"
+```
+
+# FigS8A
+
+```{r fig.height=4.5, fig.width=6.3}
+library(ChIPseeker)
+library(ggsci)
+sj2sm_liftover_gr <- rtracklayer::import.bed("../../2.Results/Results_202410/bulk_peaks.mapped.sj2sm.bed")
+txdb_SMV9 <- makeTxDbFromGFF("~/index/snakePipes_index/SMV9/annotation/genes.gtf")
+
+
+sj2sm_liftover_gr_anno <- ChIPseeker::annotatePeak(sj2sm_liftover_gr,tssRegion = c(-2000,2000),TxDb = txdb_SMV9)
+sj2sm_liftover_gr_anno@anno$genomic_class_broad <- gsub(pattern = " \\(.*\\)","",sj2sm_liftover_gr_anno@anno$annotation)
+
+
+p_genome_loc_pie <- ggpie::ggpie(as.data.frame(sj2sm_liftover_gr_anno@anno), # 
+      group_key = "genomic_class_broad",
+      count_type = "full",border_color = 'white',border_size = 0.8,
+      label_info = "ratio", label_type = "horizon",label_len = 1,nudge_y = 0.1,nudge_x = 0.2,
+      label_size = 2, label_pos = "out") + 
+  scale_fill_npg()
+p_genome_loc_pie
+ggsave(file.path(out_dir,"FigS8A.pdf"),plot = p_genome_loc_pie,width = 6,height = 4.5)
+```
+
+
+```{r}
+bamcov_files = list.files("~/Projects/Chip-seq/bam_cov",pattern = ".bw",full.names = T)
+
+strc_files <- function(files){
+  files <- basename(files)
+  stringr::str_split_fixed(files,"_",2)[,1] %>% 
+  .[grepl("^SRR",.)]
+}
+
+narrow_peaks <- list.files("~/Projects/Chip-seq/",recursive = T,pattern = "BAM_peaks.narrowPeak",full.names = T)
+
+intersect(strc_files(narrow_peaks),strc_files(bamcov_files))
+bamcov_files[-1][!(strc_files(bamcov_files) %in% strc_files(narrow_peaks))]
+
+
+load_CHiPPeaks <- function(chip_marker = "H3K4"){
+  lapply(narrow_peaks[grepl(chip_marker,narrow_peaks)], function(s){
+  peak1 <- read.csv(s,sep = "\t",header = F)
+  colnames(peak1) <- c("chrom","start","end")
+  peak1 <- GRanges(peak1)
+}) %>% Reduce(union,.)
+}
+
+H3K4Me3_peaks <- load_CHiPPeaks("H3K4")
+
+H3K9Ac_peaks <- load_CHiPPeaks("H3K9Ac")
+H3K9Me_peaks <- load_CHiPPeaks("H3K9Me3|H3K9me3")
+
+plot_pie <- function(grs){
+  gr_anno <- ChIPseeker::annotatePeak(grs,tssRegion = c(-2000,2000),TxDb = txdb_SMV9)
+  gr_anno@anno$genomic_class_broad <- gsub(pattern = " \\(.*\\)","",gr_anno@anno$annotation)
+  p_pip <- ggpie::ggpie(as.data.frame(gr_anno@anno), # 
+      group_key = "genomic_class_broad",
+      count_type = "full",border_color = 'white',border_size = 0.8,
+      label_info = "ratio", label_type = "horizon",label_len = 1,nudge_y = 0.1,nudge_x = 0.2,
+      label_size = 2, label_pos = "out") + 
+  scale_fill_npg()
+  p_pip
+
+}
+
+plot_pie(H3K4Me3_peaks)
+
+purrr::imap(list(H3K4Me3_peaks = H3K4Me3_peaks,H3K9Ac_peaks = H3K9Ac_peaks,H3K9Me_peaks = H3K9Me_peaks,sj2sm_liftover_gr = unique(makeGRangesFromDataFrame(meta_info))), ~{
+  export.bed(.x,con = sprintf("../../2.Results/Results_202410/orthCREs/%s.bed",.y))
+})
+
+```
+
+
+```{r}
+Sets <- list(H3K4Me3_peaks = H3K4Me3_peaks,H3K9Ac_peaks = H3K9Ac_peaks,H3K9Me_peaks = H3K9Me_peaks,sj2sm_liftover_gr = unique(makeGRangesFromDataFrame(meta_info)))
+ol <- ChIPpeakAnno::findOverlapsOfPeaks(Sets,maxgap  = 1L,ignore.strand = T)
+pdf(file.path(ortho_outDir,"FigS8A.pdf"),width = 6,height = 6)
+ChIPpeakAnno::makeVennDiagram(ol,TxDb = txdb_SMV9,fill= ArchR::paletteDiscrete(values = names(Sets)))
+dev.off()
+```
+
+
+```{r}
+ortho_outDir = "../../2.Results/Results_202410/orthCREs/"
+Sets <- list(H3K4Me3_peaks = H3K4Me3_peaks,H3K9Ac_peaks = H3K9Ac_peaks,H3K9Me3_peaks = H3K9Me_peaks,
+             sj2sm_liftover_gr = makeGRangesFromDataFrame(na.omit(meta_info))
+             )
+ol <- ChIPpeakAnno::findOverlapsOfPeaks(Sets,maxgap  = 1L,ignore.strand = T)
+
+pdf(file.path(ortho_outDir,"ortho_chip_promoter.pdf"),width = 6,height = 6)
+ChIPpeakAnno::makeVennDiagram(ol,TxDb = txdb_SMV9,fill= ArchR::paletteDiscrete(values = names(Sets)))
+dev.off()
+
+```
+
+
+
+```{r}
+get_fixed_peaks <- function(peak_gr,chrom_sizes,window_size = 5000){
+  peaks.fixed <- peak_gr %>%
+  dplyr::mutate(width = end - start) %>%
+  dplyr::mutate(center = start + round(width / 2, digits = 0),
+         peak = rownames(.)) %>%
+  dplyr::left_join(chrom_sizes, by = "seqnames") %>% # 
+  dplyr::mutate(flank_up = pmax(center - window_size, 1), # 
+         flank_down = pmin(center + window_size, size)) %>% # 
+  dplyr::select(seqnames, flank_up, flank_down, strand,center,peak)
+
+  colnames(peaks.fixed) <- c('seqnames', 'start',   'end','strand','centet','peak')
+  return(peaks.fixed)
+}
+```
+
+
+
+
+```{r}
+# saveRDS(bulk_peaksinfo,"~/Projects/ATAC_current/2.Results/Results_202410/bulk_peaksinfo.rds")
+bulk_peaksinfo <- readRDS("~/Projects/ATAC_current/2.Results/Results_202410/bulk_peaksinfo.rds")
+
+bulk_peaksinfo$genomic_class_broad <- gsub(pattern = " \\(.*\\)","",bulk_peaksinfo$annotation)
+
+chrom_sizes <- read.table("~/index/snakePipes_index/SMV9/genome_fasta/genome.fa.size")
+colnames(chrom_sizes) <- c('seqnames','size')
+
+sm_peaks_fixed_500bp_gr <- get_fixed_peaks(as.data.frame(sj2sm_liftover_gr_anno@anno),chrom_sizes,window_size = 500)
+
+sm_peaks_fixed_500bp_gr$name <- sj2sm_liftover_gr_anno@anno$name
+sm_peaks_fixed_500bp_gr$genomic_class_broad <- sj2sm_liftover_gr_anno@anno$genomic_class_broad
+sm_peaks_fixed_500bp_gr$transcriptId <- sj2sm_liftover_gr_anno@anno$transcriptId
+sm_peaks_fixed_500bp_gr$distanceToTSS <- sj2sm_liftover_gr_anno@anno$distanceToTSS
+
+sm_peaks_fixed_500bp_addsj <- left_join(sm_peaks_fixed_500bp_gr,dplyr::select(bulk_peaksinfo,c("name","peak_name","genomic_class_broad","transcriptId","distanceToTSS")),by = "name")
+
+sm_peaks_fixed_500bp_addsj$sm_name <- paste0(sm_peaks_fixed_500bp_addsj$seqnames,":",sm_peaks_fixed_500bp_addsj$start,"-",sm_peaks_fixed_500bp_addsj$end)
+
+
+sm_peaks_fixed_500bp_addsj <- sm_peaks_fixed_500bp_addsj %>% 
+  distinct(sm_name,.keep_all = T)
+
+# saveRDS(sm_peaks_fixed_500bp_addsj,"~/Projects/ATAC_current/2.Results/Results_202410/sm_peaks_fixed_500bp_addsj.rds")
+
+# write_xlsx(sm_peaks_fixed_500bp_addsj,path = file.path(out_dir,"01_orthoPeaks_info.xlsx"))
+# 
+# rtracklayer::export.bed(sm_peaks_fixed_500bp_gr,"../../2.Results/Results_202410/orthCREs/sm_peaks_fixed_500bp.bed")
+```
+
+
+
+```{r}
+# re-define genomic_class
+sm_peaks_fixed_500bp_addsj <- sm_peaks_fixed_500bp_addsj %>%
+    dplyr::mutate(genomic_class=
+                      dplyr::case_when(
+    genomic_class_broad.y %in% c("3' UTR" , "Distal Intergenic" ,"Downstream") ~ "Distal",
+    genomic_class_broad.y %in% c("5' UTR" , "Promoter") ~ "Promoter",
+    genomic_class_broad.y %in% c("Intron") ~ "Intronic",
+     genomic_class_broad.y %in% c("Exon") ~ "Exonic",
+  ))
+
+# add clusters
+ck <- readRDS(file.path("../../2.Results/Results_202410/Cluster_analysis/kmeans_c8/","peak_clusters_kmeans_k8.rds"))
+promoter_ids <- stringr::str_split_fixed(rownames(ck$wide.res),"\\|",2)[,2]
+promoter_cls <- data.frame(
+  peak_name = promoter_ids,
+  clusters = ck$wide.res$cluster
+)
+
+meta_info <- left_join(sm_peaks_fixed_500bp_addsj,promoter_cls)
+
+ortho_cre <- meta_info %>% na.omit()
+
+### link promoter to gene(nearst peaks),get gene-cluster
+### left_join sj2sm orthologous genes,get gene-cluster in S.mansoni
+### find 2997 sm-clusters pairs
+orthologous_sj2sm_one2one <- read.delim("~/genome/ortho/genomes/diamond/diamond_sjaV4_vs_schistosoma_mansoni_rbh.tsv",
+                                                                          sep = " ",
+                                  quote = "\"",
+                                  row.names = 1)
+sj_gene_cls <- left_join(promoter_cls,bulk_peaksinfo) %>% 
+  dplyr::group_by(transcriptId) %>% 
+  dplyr::top_n(wt = abs(distanceToTSS),n = -1) %>% 
+  dplyr::select(c("geneId","transcriptId","clusters"))
+sj2sm_tbl <- orthologous_sj2sm_one2one[,c("query_id","subject_id")]
+colnames(sj2sm_tbl) <- c("transcriptId","subject_id")
+
+ortho_genes <- left_join(sj_gene_cls,sj2sm_tbl) %>% na.omit()
+ortho_genes$transcriptId.x <- paste0("transcript:",ortho_genes$subject_id)
+ortho_genes$clusters <- paste0("C",ortho_genes$clusters)
+
+ortho_genes$genomic_class <- "Promoter"        
+
+sm_peaks_fixed_500bp_addsj_addcls <- left_join(sm_peaks_fixed_500bp_addsj,promoter_cls) %>% na.omit()
+
+
+# assign genes to different clusters according it's nearest peak's pattern
+meta_info_nearset <- meta_info %>% na.omit() %>%  
+  group_by(transcriptId.x) %>% 
+  top_n(n = 1,wt = desc(abs(distanceToTSS.x)))
+
+meta_info_nearset$clusters <- paste0("C",meta_info_nearset$clusters)
+
+
+ortho_genes$Annotation <- id2name[ortho_genes$geneId,"Note"]
+
+writexl::write_xlsx(split(ortho_genes,ortho_genes$clusters),path = "../../2.Results/Results_202410/orthCREs/ortho_genes.xlsx")
+
+```
+
+
+# FigS8B
+```{r fig.height=4, fig.width=5}
+# row: S.mansoni col:S.japonicum
+pdf(file.path(out_dir,"FigS8B.pdf"),width = 5,height = 4)
+pheatmap::pheatmap(table(sm_peaks_fixed_500bp_addsj$genomic_class_broad.x,sm_peaks_fixed_500bp_addsj$genomic_class_broad.y),cluster_rows = F,cluster_cols = F,display_numbers = T,number_format = "%.0f",angle_col = 45)
+dev.off()
+```
+
+
+
+```{r}
+library(profileplyr)
+run_comparative_chipseq_config <- list(
+  peak_bigwig_dir = "~/Projects/Chip-seq/bam_cov/avg_bw/deeptools_matrix",
+  gene_bigwig_dir = "~/Projects/Chip-seq/bam_cov/avg_bw/deeptools_matrix_genes/",
+  atac_bigwig_dir = "~/Projects/ATAC_current/2.Results/preprocess/filterd_bams/filtered_coverage/Processed/bigWigAverage/matrix/matrix"
+)
+```
+
+
+```{r}
+reNames <- function(proplyrObjects){
+  proplyrObj <- proplyrObjects
+  proplyrObj <- lapply(proplyrObj, function(x){
+    rownames(sampleData(x)) <- gsub("CHIPSeq_|-Bre","",rownames(sampleData(x)))
+    rownames(sampleData(x)) <- gsub("Adulte","Adult",rownames(sampleData(x)))
+    x
+  })
+  names(proplyrObj) <- names(proplyrObjects)
+  proplyrObj
+}
+
+# add_switchGroup_peaks <- function(proplyrObjects,meta_info,column_name = "genomic_class"){
+#   switchGroup_lists <- lapply(proplyrObjects, function(x){
+#     df <- as.data.frame(rowRanges(x))
+#     df$sm_name <- paste0(df$seqnames,":",df$start+1,"-",df$end)
+#     meta_info <- meta_info[meta_info$sm_name %in% df$sm_name,]
+#     meta_info <- meta_info[,c("sm_name",column_name)]
+#     df <- left_join(df,meta_info,by = 'sm_name') %>% na.omit()
+#     
+#     x <- x[match(df$names,rowRanges(x)$names),]
+#     
+#     rowRanges(x)$group <- df[[column_name]]
+#     switchGroup <- groupBy(x,group = "group")
+#     switchGroup
+#   })
+#   names(switchGroup_lists) <- names(proplyrObjects)
+#   switchGroup_lists
+# }
+
+
+add_switchGroup_peaks <- function(proplyrObjects,meta_info,column_name = "genomic_class"){
+    if (!column_name %in% colnames(meta_info)) {
+      stop(sprintf("Column '%s' not found in meta_info", column_name))
+    }
+  switchGroup_lists <- lapply(proplyrObjects, function(x){
+    df <- as.data.frame(rowRanges(x))
+    df$sm_name <- paste0(df$seqnames,":",df$start+1,"-",df$end)
+    meta_info <- meta_info[meta_info$sm_name %in% df$sm_name,]
+    meta_info <- meta_info[,c("sm_name",column_name)] %>% na.omit()
+    x <- x[match(meta_info$sm_name,df$sm_name),]
+    
+    if (column_name == "clusters") {
+      rowRanges(x)$group <- factor(meta_info[[column_name]],levels = paste0("C", c(3:8,1:2) )) # c(1,2,4,5,3,6)
+    }else{
+      rowRanges(x)$group <- meta_info[[column_name]]
+    }
+    switchGroup <- groupBy(x,group = "group")
+    switchGroup
+  })
+  names(switchGroup_lists) <- names(proplyrObjects)
+  switchGroup_lists
+}
+
+add_switchGroup_genes <- function(proplyrObjects,meta_info,column_name = "clusters"){
+  if (!column_name %in% colnames(meta_info)) {
+      stop(sprintf("Column '%s' not found in meta_info", column_name))}
+  proplyrObjects <- lapply(proplyrObjects, function(x){
+    meta_info <- meta_info[meta_info$transcriptId.x %in% rowRanges(x)$names,]
+    meta_info <- meta_info[,c("transcriptId.x",column_name)] %>% na.omit()
+    x <- x[match(meta_info$transcriptId.x,rowRanges(x)$names) ,]
+    
+    if (column_name == "clusters") {
+      rowRanges(x)$group <- factor(meta_info[[column_name]],levels = paste0("C", c(3:8,1:2) )) # c(1,2,4,5,3,6)
+    }else{
+      rowRanges(x)$group <- meta_info[[column_name]]
+    }
+    
+    switchGroup <- groupBy(x,group = "group")
+    switchGroup
+  })
+  proplyrObjects
+}
+
+
+generate_htlist_histone <- function(proplyrObjects,
+                            col_pals,
+                            out_dir = NULL,
+                            prefix = "AllRegion",
+                            save = TRUE,
+                            figsize = list("regular" = c(3.2,5),
+                                           "wider" = c(6,5))){
+  lapply(names(proplyrObjects), function(x){
+    obj <- proplyrObjects[[x]]
+    if (x %in% c("H3K27Ac","H3K9Ac","H3K9Me3","H4K20Me1")) {
+      sample_order_index <- c(2,1)
+      assays(obj) <-  assays(obj)[sample_order_index]
+      sampleData(obj) <- sampleData(obj)[sample_order_index,]
+      ht <- generateEnrichedHeatmap(object = obj,
+                                    matrices_color = col_pals[[x]])
+      p_w = figsize$regular[1]
+      p_h = figsize$regular[2]
+      
+    }else if(x %in% c("H3K4Me3","H3K27Me3")){
+      sample_order_index <- c(4,5,2,3,1)
+      assays(obj) <-  assays(obj)[sample_order_index]
+      sampleData(obj) <- sampleData(obj)[sample_order_index,]
+      ht <- generateEnrichedHeatmap(object = obj,
+                              matrices_color = col_pals[[x]])
+      p_w = figsize$wider[1]
+      p_h = figsize$wider[2]
+    }else{
+      return(NULL)
+    }
+    if (save) {
+      pdf(file.path(out_dir,sprintf("%s_%s_ht.pdf",prefix,x)),width = p_w,height = p_h)
+      print(ht)
+      dev.off()
+    }
+    return(ht)
+  })
+}
+```
+
+
+# load file
+
+```{r}
+load_proplyrObjs_histone <- function(input_dir,pattern = "_ReferencePoint.gz"){
+  proplyrObjects <- lapply(list.files(input_dir,sprintf("*%s",pattern),full.names = T),import_deepToolsMat)
+  names(proplyrObjects) <- gsub("CHIP_","",gsub(pattern,"",
+                                                basename(list.files(input_dir,
+                                                                    pattern = sprintf("*%s",pattern),full.names = T))))
+  proplyrObjects <- reNames(proplyrObjects)
+  proplyrObjects
+}
+
+proplyrObjects_histones <- lapply(run_comparative_chipseq_config[c("peak_bigwig_dir","gene_bigwig_dir")], function(x){
+  patterns <- c("_ReferencePoint.gz","_ScaleRegions.gz")
+  objs <- lapply(patterns, 
+         load_proplyrObjs_histone,input_dir = x)
+  names(objs) <- c("ReferencePoint","ScaleRegions")
+  return(objs)
+})
+names(proplyrObjects_histones) <- c("peaks","genes")
+
+
+patterns <- c("_ReferencePoint.gz","_ScaleRegions.gz")
+proplyrObjects_histones_500bp <- lapply(patterns, 
+       load_proplyrObjs_histone,
+       input_dir = "~/Projects/Chip-seq/bam_cov/avg_bw/deeptools_matrix_genes_extsize500bp/")
+names(proplyrObjects_histones_500bp) <- c("ReferencePoint","ScaleRegions")
+
+### save objs to RDS
+saveRDS(proplyrObjects_histones,"../../2.Results/Results_202410/orthCREs/proplyrObjects_histones.rds")
+
+saveRDS(proplyrObjects_histones_500bp,"../../2.Results/Results_202410/orthCREs/proplyrObjects_histones_500bp.rds")
+```
+
+
+Loading data
+```{r}
+proplyrObjects_histones <- readRDS("../../2.Results/Results_202410/orthCREs/proplyrObjects_histones.rds")
+proplyrObjects_histones_500bp <- readRDS("../../2.Results/Results_202410/orthCREs/proplyrObjects_histones.rds")
+```
+
+
+# Fig6A/6B/FigS9A
+```{r}
+# col_pals <- list(
+#   H3K27Ac = c("white","red3"),
+#   H3K9Ac = c("white","#F1A340"),
+#   H3K9Me3 = c("white","#6C7EDA"),
+#   H4K20Me1 = c("white","#E64B35"),
+#   H3K4Me3 = c("white","#4DBBD5"),
+#   H3K27Me3 = c("white","#00A087")
+# )
+# 
+# histone_type <- c("H3K27Ac", "H3K9Ac", "H3K9Me3", "H4K20Me1", "H3K4Me3", "H3K27Me3")
+# col_pals <- map(histone_type, function(x){
+#   return(c("white",ArchR::paletteDiscrete(values = histone_type)[[x]]))
+# })
+# names(col_pals) <- histone_type
+
+col_pals <- list(H3K27Ac = c("white", "#89288F"), H3K9Ac = c("white", "#272E6A"
+), H3K9Me3 = c("white", "#208A42"), H4K20Me1 = c("white", "red"
+), H3K4Me3 = c("white", "#D51F26"), H3K27Me3 = c("white", "#F47D2B"
+))
+
+
+col_pals <- list(H3K27Ac = c("white", "#D51F26"),
+                 H3K9Ac = c("white", "#D51F26"),
+                 H3K9Me3 = c("white", "#272E6A"), 
+                 H4K20Me1 = c("white", "#D51F26"), 
+                 H3K4Me3 = c("white", "#D51F26"), 
+                 H3K27Me3 = c("white", "#272E6A")
+                 )
+
+
+out_dir = "../../2.Results/Results_202410/orthCREs/pdf_20241226/"
+
+
+
+process_region <- function(region, proplyrObjects_histones, out_dir, col_pals, meta_info) {
+  save_dir <- file.path(out_dir, region)
+  dir.create(save_dir, showWarnings = F, recursive = T)
+  
+  process_kind <- function(kind) {
+    objs <- proplyrObjects_histones[[region]][[kind]]
+    
+    # Generate base heatmap
+    generate_htlist_histone(
+      proplyrObjects = objs,
+      out_dir = save_dir,
+      prefix = sprintf("All%s_%s", region, kind),
+      col_pals = col_pals,
+      save = T
+    )
+    
+    # Generate grouped heatmaps
+    for (groupBy in c( "genomic_class","clusters")) { #
+      group_objs <- if(region == "peaks") {
+        add_switchGroup_peaks(objs, meta_info, column_name = groupBy)
+      } else {
+        add_switchGroup_genes(objs, meta_info, column_name = groupBy)
+      }
+      generate_htlist_histone(
+        proplyrObjects = group_objs,
+        out_dir = save_dir,
+        prefix = sprintf("All%s_%s_%s", region, kind, groupBy),
+        col_pals = col_pals,
+        save = T,
+        figsize = list(
+          "regular" = c(3.2, 5),
+          "wider" = c(6.8, 6.2)
+        )
+      )
+    }
+  }
+  
+  lapply(c("ReferencePoint", "ScaleRegions"), process_kind)
+}
+
+
+job::job({
+  process_region("peaks", proplyrObjects_histones, out_dir, col_pals, meta_info_nearset)
+},import = list(process_region,proplyrObjects_histones, out_dir, col_pals, meta_info_nearset,add_switchGroup_peaks,add_switchGroup_genes,generate_htlist_histone,ortho_genes))
+
+job::job({
+  process_region("genes", proplyrObjects_histones, out_dir, col_pals, ortho_genes)
+},import = list(process_region,proplyrObjects_histones, out_dir, col_pals, meta_info_nearset,add_switchGroup_peaks,add_switchGroup_genes,generate_htlist_histone,ortho_genes))
+```
+
+
+```{r fig.height=5, fig.width=5.5}
+
+library(profileplyr)
+library(ComplexHeatmap)
+library(RColorBrewer)
+library(dendextend)
+library(tidyverse)
+library(dplyr)
+library(ggdendro)
+
+# # Get H3K27Me3 data
+# proplyrObjX <- proplyrObjects_histones_500bp$ReferencePoint$H3K27Me3
+
+expr_mat_l <- lapply(names(proplyrObjects_histones_500bp$ReferencePoint), function(n){
+  proplyrObjX <- proplyrObjects_histones_500bp$ReferencePoint[[n]]
+  # Calculate mean signal for each gene
+  proplyrObject_summ <- summarize(proplyrObjX, 
+                                 fun = rowMeans, 
+                                 output = "object")
+  # Get expression matrix and prepare data
+  expr_mat <- assay(proplyrObject_summ)
+  rownames(expr_mat) <- rowRanges(proplyrObjX)$names
+  return(expr_mat)
+})
+
+names(expr_mat_l) <- names(proplyrObjects_histones_500bp$ReferencePoint)
+
+
+combined_mat_l <- lapply(list(c( "H3K9Ac", "H3K9Me3", "H4K20Me1","H3K27Ac"),
+         c("H3K4Me3","H3K27Me3")
+         ), function(t){
+           expr_mat_l[t] %>% 
+     map(~ .x %>% 
+               as.data.frame %>%
+               rownames_to_column('rn')) %>% 
+     reduce(full_join, by = 'rn') %>%
+     column_to_rownames('rn')
+         })
+names(combined_mat_l) <- c('s2','s5')
+combined_mat_l$s5
+
+
+expr_mat <- combined_mat_l$s5[rowSums(combined_mat_l$s5) > 0,]
+smeta_info <- ortho_genes[ortho_genes$transcriptId.x %in% rownames(expr_mat),]  #meta_info[meta_info$transcriptId.x %in% rownames(expr_mat),] %>%
+  #dplyr::select(c("transcriptId.x","clusters")) %>% na.omit()
+# Match expression data with metadata
+expr_mat <- expr_mat[match(smeta_info$transcriptId.x,rownames(expr_mat)), ]
+
+H3K4Me3_mat <- expr_mat[,1:5]
+H3K27Me3_mat <- expr_mat[,6:10]
+
+combined_mat <- combined_mat_l$s2[rowSums(combined_mat_l$s2) > 0,]
+smeta_info_2 <- ortho_genes[ortho_genes$transcriptId.x %in% rownames(combined_mat),] 
+combined_mat <- combined_mat[match(smeta_info_2$transcriptId.x,rownames(combined_mat)), ]
+
+
+
+plot_hc <- function(histone_mat, smeta_info){
+  # Calculate cluster means using the passed parameters
+  cluster_means <- histone_mat %>%
+    as.data.frame() %>%
+    tibble::rownames_to_column("gene_id") %>%
+    mutate(cluster = smeta_info$clusters) %>%
+    na.omit() %>% 
+    group_by(cluster) %>%
+    summarise(across(where(is.numeric), mean)) %>%
+    column_to_rownames("cluster")
+  
+  # Calculate hierarchical clustering
+  hc <- hclust(dist(cluster_means), method = "complete")
+  ddata <- dendro_data(hc, type = "rectangle")
+  
+  p2 <- ggplot() + 
+    geom_segment(data = ddata$segments, 
+                 aes(x = x, y = y, xend = xend, yend = yend)) + 
+    geom_text(data = ddata$labels, 
+              aes(x = x, y = y, label = label), size = 3, vjust = 0, hjust = -0.5) +
+    coord_flip() + 
+    scale_y_reverse(expand = c(0.1, 0.1)) +
+    xlab("") + 
+    ylab("") +
+    theme_dendro()
+  p2
+}
+
+
+
+
+p <- plot_hc(H3K4Me3_mat,smeta_info) + ggtitle(label = "H3K4Me3") + theme(plot.title = element_text(hjust = 0.5)) + scale_x_reverse(expand = c(0.05, 0.05)) + plot_hc(H3K27Me3_mat,smeta_info) + ggtitle(label = "H3K27Me3") + theme(plot.title = element_text(hjust = 0.5)) + scale_x_reverse(expand = c(0.05, 0.05))
+
+
+ggsave("../../2.Results/Results_202410/orthCREs/pdf_20241226/cluster_h3k4m3_h3k27me3.pdf",
+       width = 5.5,height = 5,plot = p)
+
+
+p <- plot_hc(combined_mat,smeta_info_2) + scale_x_reverse(expand = c(0.05, 0.05))
+ggsave("../../2.Results/Results_202410/orthCREs/pdf_20241226/cluster_combined.pdf",width = 3.22,height = 7.58,plot = p)
+```
+
+
+# FigS9B
+```{r}
+group_obj_Ref_peaks <- add_switchGroup_peaks(proplyrObjects_histones$peaks$ScaleRegions,meta_info_nearset,column_name = "clusters")
+
+lapply(names(group_obj_Ref_peaks), function(name){
+  group_obj_Ref_peaks[[name]] %>% 
+    summarize(fun = rowMeans, output = "long") %>% 
+    mutate(clusters = factor(as.character(group),levels = paste0("C", c(3:8,1:2))
+                             )) %>%  #c(1,2,4,5,3,6)
+    tidyplot(x = clusters, y = Signal, color = clusters) %>% 
+    add_boxplot(alpha = 0.4) %>% 
+    #add_test_asterisks(ref.group = "C6") %>% 
+    adjust_colors(new_colors = c("black", "#D1352C","#97D3E3","#3B78B0","green4","#644296","#F47D2B","#FEE500")) %>% 
+    #add_data_points_beeswarm() %>% 
+    tidyplots::split_plot(by = "Sample") %>%
+    save_plot(filename = sprintf("../../2.Results/Results_202410/orthCREs/pdf_20241223/Barplot_%s_RefPeaks.pdf", name))
+})
+
+```
+
+
+```{r}
+group_obj_Scale_genes <- add_switchGroup_genes(proplyrObjects_histones$genes$ScaleRegions,ortho_genes,column_name = "clusters")
+
+lapply(names(group_obj_Scale_genes), function(name){
+  group_obj_Scale_genes[[name]] %>% 
+    summarize(fun = rowMeans, output = "long") %>% 
+    mutate(clusters = factor(as.character(group),levels = paste0("C", c(3:8,1:2))
+                             )) %>%  #c(1,2,4,5,3,6)
+    tidyplot(x = clusters, y = Signal, color = clusters) %>% 
+    add_boxplot(alpha = 0.4) %>% 
+    #add_test_asterisks(ref.group = "C6") %>% 
+    adjust_colors(new_colors = c("black", "#D1352C","#97D3E3","#3B78B0","green4","#644296","#F47D2B","#FEE500")
+                  ) %>% 
+    #add_data_points_beeswarm() %>% 
+    tidyplots::split_plot(by = "Sample") %>%
+    save_plot(filename = sprintf("../../2.Results/Results_202410/orthCREs/pdf_20241223/Barplot_%s_ScaleGenes.pdf", name))
+})
+```
+
+
+
+# Fig6C
+```{r}
+
+my_colors <- 
+  new_color_scheme(c("#E06681","#F1A340", "#6C7EDA", "#E64B35", "#4DBBD5", "#00A087"),
+                   name = "my_custom_color_scheme")
+
+df <- summarize(group_obj_Ref_peaks$H3K27Me3,fun = rowMeans, output = "long") 
+df %>% 
+  mutate(clusters = factor(group,levels = paste0("C", c(3:8,1:2)) )) %>%  # paste0("C",c(1,2,4,5,3,6)  )
+  dplyr::arrange(clusters) %>% 
+  mutate("Dev.stage" = factor(stringr::str_split_fixed(Sample,"_",2)[,1],
+                              levels = c("Miracidium","somules","Sporocyst","Cercaire","Adult"))) %>% 
+  tidyplot(x = `clusters`, y = Signal, color = `Dev.stage`) %>% 
+  add_boxplot(alpha = 0.4) %>% 
+  #adjust_colors(colors_discrete_ibm) %>% 
+  add_sem_errorbar() %>% 
+  add_test_asterisks(method = "wilcox_test",ref.group = 1) %>% 
+  #add_data_points_beeswarm() %>% 
+  add_reference_lines(y = median(df$Signal)) %>% 
+  adjust_x_axis(rotate_labels = T) %>%
+  #adjust_y_axis(limits = c(0,8)) %>% 
+  adjust_x_axis_title(title = "") %>%
+  adjust_size(width = 80,height = 40) %>% 
+  tidyplots::theme_tidyplot() %>%
+  #tidyplots::split_plot(by = "clusters")  
+  save_plot("../../2.Results/Results_202410/orthCREs/pdf_20241223/Barplot_H3K27Me3_Ref_byStage.pdf")
+
+```
+
+
+```{r}
+library(tidyverse)
+library(rstatix)
+
+
+df_prepped <- df %>% 
+  mutate(clusters = factor(group, levels = paste0("C", c(3:8,1:2)))) %>%
+  dplyr::arrange(clusters) %>% 
+  mutate("Dev.stage" = factor(stringr::str_split_fixed(Sample,"_",2)[,1],
+                              levels = c("Miracidium","somules","Sporocyst","Cercaire","Adult")))
+
+
+overall_mean <- mean(df_prepped$Signal, na.rm = TRUE)
+
+
+#  Wilcoxon test
+results_wilcox <- df_prepped %>%
+  filter(Dev.stage == "Cercaire") %>%
+  group_by(clusters) %>%
+  summarise(
+    median = median(Signal, na.rm = TRUE),
+    n = n(),
+    p_value = wilcox.test(Signal, mu = overall_mean, alternative = "greater")$p.value,
+    significant = p_value < 0.05,
+    significance = ifelse(p_value < 0.001, "***",
+                   ifelse(p_value < 0.01, "**",
+                   ifelse(p_value < 0.05, "*", "ns")))
+  )
+
+
+print("T-test results:")
+print(results_t)
+print("Wilcoxon test results:")
+print(results_wilcox)
+
+p <- df_prepped %>% 
+  tidyplot(x = `clusters`, y = Signal, color = `Dev.stage`) %>% 
+  add_boxplot(alpha = 0.4) %>% 
+  add_sem_errorbar() %>%
+  add_reference_lines(y = overall_mean) %>% 
+  adjust_x_axis(rotate_labels = T) %>%
+  adjust_x_axis_title(title = "") %>%
+  adjust_size(width = 80, height = 40) %>% 
+  tidyplots::theme_tidyplot()
+
+y_max <- max(df_prepped$Signal, na.rm = TRUE)
+y_pos <- y_max * 1.05
+
+for(i in 1:nrow(results_t)) {
+  cluster <- results_t$clusters[i]
+  signif <- results_t$significance[i]
+  cluster_index <- which(levels(df_prepped$clusters) == cluster)
+  
+  if(length(cluster_index) > 0 && results_t$n[i] > 0) {
+    p$plot <- p$plot +
+      ggplot2::annotate("text", 
+               x = cluster_index, 
+               y = y_pos,
+               label = signif)
+  }
+}
+
+print(p)
+```
+
+
+
+
+```{r}
+x <- proplyrObject_atac$tss
+rownames(sampleData(x)) <- c("Egg","Miracidium","Sporocyst","Cercariae")
+promoter_cls_info <- promoter_cls_info[ promoter_cls_info$transcriptId %in% rowRanges(x)$names, ]
+x <- x[match(promoter_cls_info$transcriptId,rowRanges(x)$names)]
+rowRanges(x)$clusters <- promoter_cls_info$clusters
+switchGroup <- groupBy(x,group = "clusters")
+
+df <- summarize(switchGroup,fun = rowMeans, output = "long") 
+df$Sample <- factor(df$Sample,levels = rev(c("Egg","Miracidium","Sporocyst","Cercariae")))
+
+p <- df %>% 
+  mutate(cluster = factor(paste0("C",clusters),levels = paste0("C",rev(c(1,2,4,5,3,6))  )) ) %>%  # 
+  dplyr::arrange(cluster) %>% 
+  tidyplot(x = `Signal`, y = cluster, color = `Sample`) %>% 
+  add_boxplot(alpha = 1,show_outliers = F,show_whiskers = T) %>% 
+  #add_test_asterisks(method = "wilcox_test",ref.group = "all") %>% 
+  #add_data_points_beeswarm() %>% 
+  adjust_size(width = 40,height = 120) %>% 
+  add_reference_lines(x = median(df$Signal)) %>% 
+  adjust_x_axis(rotate_labels = T,limits = c(0,110)) %>% 
+  adjust_x_axis_title(title = "Normalized ATAC-seq signal") +
+  theme_pubr(border = T,legend = 'right') + 
+  scale_fill_manual(values = col_pal) +
+  scale_color_manual(values = col_pal) 
+p %>%     save_plot("../../2.Results/Results_202410/orthCREs/atac/boxplot.pdf")
+
+```
+
+
+
+# check genes in cluster 6 is or not polycistrons
+```{r}
+smp_genes <- c("Smp_078560", "Smp_043030", "Smp_032280", "Smp_059790", "Smp_152300", 
+               "Smp_196600", "Smp_060270", "Smp_049160", "Smp_033950", "Smp_194530",
+               "Smp_147400", "Smp_158910", "Smp_130270", "Smp_129500", "Smp_197420",
+               "Smp_054800", "Smp_063110", "Smp_162540", "Smp_169360", "Smp_030250",
+               "Smp_003990", "Smp_091460", "Smp_082780", "Smp_152310", "Smp_036590",
+               "Smp_055420", "Smp_060160", "Smp_049250", "Smp_017990", "Smp_040390",
+               "Smp_008260", "Smp_065110", "Smp_001560", "Smp_071520", "Smp_003700",
+               "Smp_035360", "Smp_054440", "Smp_200670", "Smp_045530", "Smp_212340",
+               "Smp_092320", "Smp_211090", "Smp_053640", "Smp_127690", "Smp_058150",
+               "Smp_027000", "Smp_125220", "Smp_042160", "Smp_137170", "Smp_072370",
+               "Smp_115290", "Smp_169970", "Smp_134560", "Smp_053040", "Smp_006060",
+               "Smp_021160", "Smp_179660", "Smp_053550", "Smp_202560", "Smp_089870",
+               "Smp_068950", "Smp_005790", "Smp_082280", "Smp_092180", "Smp_078700",
+               "Smp_078780", "Smp_202000", "Smp_182880", "Smp_021340", "Smp_105860",
+               "Smp_194950", "Smp_165470", "Smp_145370", "Smp_083730", "Smp_201950",
+               "Smp_147910", "Smp_073470", "Smp_129900", "Smp_017900", "Smp_008770",
+               "Smp_123165")
+```
+
+
+```{r}
+polycistrons <- list(
+  up_stream_200bp = c(
+"Smp_140830.1",
+"Smp_129050.1",
+"Smp_025950.1",
+"Smp_025670.1",
+"Smp_152820.1",
+"Smp_133700.1",
+"Smp_122050.1",
+"Smp_048880.1",
+"Smp_023170.1",
+"Smp_181000.1",
+"Smp_140300.1",
+"Smp_079760.1",
+"Smp_084890.1",
+"Smp_030020.1",
+"Smp_120960.1",
+"Smp_138100.1",
+"Smp_006970.1",
+"Smp_172620.1",
+"Smp_146670.1",
+"Smp_038640.1",
+"Smp_153860.2",
+"Smp_090800.1",
+"Smp_090820.1",
+"Smp_175210.1",
+"Smp_149100.1",
+"Smp_127110.1",
+"Smp_157000.1",
+"Smp_142990.1",
+"Smp_038420.1",
+"Smp_171960.1",
+"Smp_080520.1",
+"Smp_012050.1",
+"Smp_088380.1",
+"Smp_170260.1",
+"Smp_059880.1",
+"Smp_094470.1",
+"Smp_024110.1",
+"Smp_180360.1",
+"Smp_196030.1",
+"Smp_192920.1",
+"Smp_160270.1",
+"Smp_133910.1",
+"Smp_103320.1",
+"Smp_155560.1",
+"Smp_144870.1",
+"Smp_180530.4"
+),
+down_stream_200bp = c(
+"Smp_140830.1",
+"Smp_129050.1",
+"Smp_025950.1",
+"Smp_025670.1",
+"Smp_152820.1",
+"Smp_133700.1",
+"Smp_122050.1",
+"Smp_048880.1",
+"Smp_023170.1",
+"Smp_181000.1",
+"Smp_140300.1",
+"Smp_079760.1",
+"Smp_084890.1",
+"Smp_030020.1",
+"Smp_120960.1",
+"Smp_138100.1",
+"Smp_006970.1",
+"Smp_172620.1",
+"Smp_146670.1",
+"Smp_038640.1",
+"Smp_153860.2",
+"Smp_090800.1",
+"Smp_090820.1",
+"Smp_175210.1",
+"Smp_149100.1",
+"Smp_127110.1",
+"Smp_157000.1",
+"Smp_142990.1",
+"Smp_038420.1",
+"Smp_171960.1",
+"Smp_080520.1",
+"Smp_012050.1",
+"Smp_088380.1",
+"Smp_170260.1",
+"Smp_059880.1",
+"Smp_094470.1",
+"Smp_024110.1",
+"Smp_180360.1",
+"Smp_196030.1",
+"Smp_192920.1",
+"Smp_160270.1",
+"Smp_133910.1",
+"Smp_103320.1",
+"Smp_155560.1",
+"Smp_144870.1",
+"Smp_180530.4"
+),
+up_stream_2kb = c(
+"Smp_003770.1",
+"Smp_003630.1",
+"Smp_035010.1",
+"Smp_020370.1",
+"Smp_020210.1",
+"Smp_034530.1",
+"Smp_012450.1",
+"Smp_165510.1",
+"Smp_034030.1",
+"Smp_200830.1",
+"Smp_136210.1",
+"Smp_025680.1",
+"Smp_066820.1",
+"Smp_114160.1",
+"Smp_152750.1",
+"Smp_057140.1",
+"Smp_165030.1",
+"Smp_173050.2",
+"Smp_021280.1",
+"Smp_147940.1",
+"Smp_187170.1",
+"Smp_127340.1",
+"Smp_038820.1",
+"Smp_176620.1",
+"Smp_121610.3",
+"Smp_048870.1",
+"Smp_049000.1",
+"Smp_012410.1",
+"Smp_023160.1",
+"Smp_180990.1",
+"Smp_033590.1",
+"Smp_140400.1",
+"Smp_075030.1",
+"Smp_074930.1",
+"Smp_150910.1",
+"Smp_026250.3",
+"Smp_195160.1",
+"Smp_123620.1",
+"Smp_123530.1",
+"Smp_079750.1",
+"Smp_084900.1",
+"Smp_030030.1",
+"Smp_120980.1",
+"Smp_042690.1",
+"Smp_114470.1",
+"Smp_006980.1",
+"Smp_188210.1",
+"Smp_150050.1",
+"Smp_146660.1",
+"Smp_038630.1",
+"Smp_066960.2",
+"Smp_058970.1",
+"Smp_090790.1",
+"Smp_090830.1",
+"Smp_070170.1",
+"Smp_175220.1",
+"Smp_042420.1",
+"Smp_080130.1",
+"Smp_149120.1",
+"Smp_027370.1",
+"Smp_035730.1",
+"Smp_089060.2",
+"Smp_126750.1",
+"Smp_049930.1",
+"Smp_064400.1",
+"Smp_155210.1",
+"Smp_052760.1",
+"Smp_024930.1",
+"Smp_149360.1",
+"Smp_101220.1",
+"Smp_133850.1",
+"Smp_191360.1",
+"Smp_143000.1",
+"Smp_038420.1",
+"Smp_038430.1",
+"Smp_036630.1",
+"Smp_146490.1",
+"Smp_032920.2",
+"Smp_114910.1",
+"Smp_165540.1",
+"Smp_128610.1",
+"Smp_088390.1",
+"Smp_088380.1",
+"Smp_059870.1",
+"Smp_165830.1",
+"Smp_173910.1",
+"Smp_131960.1",
+"Smp_018020.1",
+"Smp_066010.2",
+"Smp_157710.1",
+"Smp_045960.1",
+"Smp_046090.2",
+"Smp_046120.1",
+"Smp_024120.1",
+"Smp_180370.1",
+"Smp_162350.1",
+"Smp_194930.1",
+"Smp_037400.1",
+"Smp_015440.1",
+"Smp_174990.1",
+"Smp_136530.1",
+"Smp_162910.1",
+"Smp_160260.1",
+"Smp_077400.1",
+"Smp_136580.1",
+"Smp_198750.1",
+"Smp_000640.1",
+"Smp_180190.1",
+"Smp_103330.1",
+"Smp_155580.1",
+"Smp_041680.1",
+"Smp_042230.1",
+"Smp_105070.1",
+"Smp_107240.1",
+"Smp_164650.1"
+),down_stream_2kb = c(
+"Smp_003760.1",
+"Smp_124110.1",
+"Smp_035000.1",
+"Smp_020360.1",
+"Smp_133160.1",
+"Smp_140830.1",
+"Smp_012460.1",
+"Smp_129050.1",
+"Smp_140550.1",
+"Smp_200840.1",
+"Smp_025950.1",
+"Smp_025670.1",
+"Smp_066830.1",
+"Smp_196480.1",
+"Smp_152760.1",
+"Smp_152820.1",
+"Smp_079570.1",
+"Smp_092990.1",
+"Smp_133700.1",
+"Smp_147930.1",
+"Smp_122050.1",
+"Smp_127350.1",
+"Smp_143290.1",
+"Smp_099240.1",
+"Smp_194560.1",
+"Smp_048880.1",
+"Smp_048990.1",
+"Smp_012400.1",
+"Smp_023170.1",
+"Smp_181000.1",
+"Smp_140300.1",
+"Smp_033770.1",
+"Smp_162650.1",
+"Smp_074940.1",
+"Smp_160570.1",
+"Smp_026260.1",
+"Smp_076650.1",
+"Smp_123610.1",
+"Smp_123520.1",
+"Smp_079760.1",
+"Smp_084890.1",
+"Smp_030020.1",
+"Smp_120960.1",
+"Smp_042680.1",
+"Smp_138100.1",
+"Smp_006970.1",
+"Smp_172620.1",
+"Smp_150040.2",
+"Smp_146670.1",
+"Smp_038640.1",
+"Smp_066970.1",
+"Smp_153860.2",
+"Smp_090800.1",
+"Smp_090820.1",
+"Smp_070200.1",
+"Smp_175210.1",
+"Smp_042430.1",
+"Smp_165320.1",
+"Smp_149100.1",
+"Smp_027360.1",
+"Smp_141410.1",
+"Smp_089050.1",
+"Smp_126760.1",
+"Smp_049920.1",
+"Smp_064390.1",
+"Smp_155200.1",
+"Smp_052750.1",
+"Smp_135720.1",
+"Smp_149350.1",
+"Smp_127110.1",
+"Smp_133860.1",
+"Smp_157000.1",
+"Smp_142990.1",
+"Smp_038410.1",
+"Smp_038420.1",
+"Smp_141890.1",
+"Smp_045060.1",
+"Smp_032930.1",
+"Smp_171960.1",
+"Smp_080520.1",
+"Smp_012050.1",
+"Smp_088380.1",
+"Smp_170260.1",
+"Smp_059880.1",
+"Smp_165840.2",
+"Smp_094470.1",
+"Smp_131950.1",
+"Smp_018030.1",
+"Smp_157810.1",
+"Smp_157700.1",
+"Smp_146870.1",
+"Smp_146900.1",
+"Smp_146910.1",
+"Smp_024110.1",
+"Smp_180360.1",
+"Smp_196030.1",
+"Smp_194920.1",
+"Smp_142350.1",
+"Smp_130610.1",
+"Smp_174980.1",
+"Smp_136520.1",
+"Smp_192920.1",
+"Smp_160270.1",
+"Smp_077390.1",
+"Smp_026700.1",
+"Smp_097710.1",
+"Smp_000630.1",
+"Smp_133910.1",
+"Smp_103320.1",
+"Smp_155560.1",
+"Smp_144870.1",
+"Smp_145070.1",
+"Smp_105080.1",
+"Smp_180530.4",
+"Smp_078900.1"
+))
+```
+
+```{r}
+cls_6 <- left_join(sm_peaks_fixed_500bp_addsj,promoter_cls) %>% 
+  dplyr::filter(clusters == 6) %>% 
+  .$transcriptId
+cls_6[gsub("\\.[0-9]","",gsub("transcript:","",cls_6)) %in% gsub("\\.[0-9]","",unlist(polycistrons))]
+```
+
+
+```{r}
+save.image(file = "../../atac_seq_20250102.RData")
+```

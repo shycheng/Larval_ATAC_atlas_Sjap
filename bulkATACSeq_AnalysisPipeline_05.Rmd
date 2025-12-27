@@ -1,0 +1,380 @@
+# 0.Load config
+```{r}
+library(tidyverse)
+library(ggpubr)
+library(ggsci)
+
+ATACpipe_config <- list(
+  ROOT_DIR = "~/Projects/ATAC_current/2.Results/Results_202410/",
+  BAM_DIR = "~/Projects/ATAC_current/2.Results/preprocess/filterd_bams/",
+  Peak_DIR = "~/Projects/ATAC_current/2.Results/preprocess/filterd_bams/name_sorted_bams/Genrich/",
+  sjaV3_gtf = "/home/shycheng/genome/Schitosoma_jp/reName_chr/sjaV3_Hu/annotation/genes.gtf",
+  kmeans_k = 6
+)
+```
+
+
+
+# Fig7A
+```{r}
+plot_pca <- function(pca_outDir = file.path(ATACpipe_config$ROOT_DIR, "snp_data/pca_20241029/pruned"),
+                     prefix = "ACR.LDfilter.pca") {
+  pca <- read_table(file.path(pca_outDir, paste0(prefix, ".eigenvec")), col_names = F)
+  pca <- pca %>% mutate(
+    ID =
+      case_when(
+        X1 == X2 ~ X2,
+        TRUE ~ paste(X1, X2, sep = "_")
+      )
+  )
+
+  eigenval <- scan(file.path(pca_outDir, paste0(prefix, ".eigenval")))
+  pve <- data.frame(PC = 1:10, pve = eigenval / sum(eigenval) * 100)
+
+  # set names
+  names(pca)[3:12] <- paste0("PC", 1:10)
+  pheno <- read.table(file.path("/home/shycheng/Projects/ATAC_current/2.Results/Results_202410//snp_data/", "Sample_ID"), header = T)
+  rownames(pheno) <- pheno$ind
+  pca$pop <- pheno[pca$ID, "pop"]
+  pca$Location <- pheno[pca$ID, "Location"]
+
+  # plot pca
+  b <- ggplot(pca, aes(PC1, PC2, col = pop)) +
+    # add label for pop one pop is one label,not all points
+    # geom_text(aes(label = pop),size = 2) +
+    geom_point(size = 2) +
+    scale_colour_npg() +
+    theme_light()
+  PCA_ACR <- b + xlab(paste0("PC1 (", signif(pve$pve[1], 3), "%)")) + ylab(paste0("PC2 (", signif(pve$pve[2], 3), "%)")) +
+    ggpubr::theme_pubr(border = T)
+  PCA_ACR
+}
+
+
+pca_ACRs <- plot_pca(file.path(ATACpipe_config$ROOT_DIR, "snp_data/pca_20241029/pruned/ACR/"))
+pca_ALL <- plot_pca(file.path(ATACpipe_config$ROOT_DIR, "snp_data/pca_20241029/pruned/ALL/"),
+  prefix = "ALL.LDfilter.pca"
+)
+pca <- pca_ACRs + pca_ALL
+
+ggsave(filename = file.path(ATACpipe_config$ROOT_DIR, "Fig7A_PCA_snp.pdf"), width = 5.8, height = 3.58, plot = pca)
+```
+
+
+
+# 2.SNP in ACRs
+## 2.1 stats the snp in ACRs /equal width left and right region 
+# Fig7B/7C
+
+
+
+```{r fig.height=6, fig.width=6}
+Merge.peak.gr <- readRDS(file.path(ATACpipe_config$ROOT_DIR, "Merge.peak.gr.rds"))
+### peaks coverage
+sum(width(Merge.peak.gr@anno)) / 408557700
+
+chisq.test(matrix(c(
+  176113, 5547761,
+  15764554, 408557700
+), ncol = 2))
+
+
+snp_data <- matrix(c(
+  176113, 5547761,
+  15764554, 408557700
+), ncol = 2)
+
+# Calculate percentages for each combination
+df <- as.data.frame(stack(snp_data))
+df$percentage <- c(
+  176113 / 5547761, 176113 / 5547761,
+  15764554 / 408557700, 15764554 / 408557700
+)
+df$percentage_label <- paste0(round(df$percentage * 100, 2), "%")
+df$percentage_label[c(2, 4)] <- NA
+
+colnames(snp_data) <- c("SNP", "GenomeCov")
+rownames(snp_data) <- c("ACRs", "WholeGenome")
+
+p1 <- ggplot(df, aes(x = col, y = value, fill = row)) +
+  geom_bar(position = "fill", stat = "identity") +
+  geom_text(aes(label = percentage_label), position = position_fill(vjust = 0.5)) +
+  theme_pubr(border = T) +
+  ylab("Percentage") +
+  xlab("")
+
+snp_data <- data.frame(
+  cov = round(c(176113 / 15764.554, 5547761 / 408557.700), digits = 2),
+  type = c("ACRs", "WholeGenome")
+)
+
+p2 <- ggplot(
+  snp_data,
+  aes(x = type, y = cov, fill = type)
+) +
+  geom_bar(stat = "identity") +
+  geom_text(aes(label = cov), vjust = -0.3) +
+  theme_pubr(border = T) +
+  ylab(label = "Density of SNP(/kb) ")
+p2 <- p2 + xlab(label = "")
+
+plot_snp_stas <- ggarrange(p1, p2, common.legend = T)
+
+pdf(file = file.path(ATACpipe_config$ROOT_DIR, "Fig7B_SNP_stas.pdf"), width = 6, height = 6)
+plot_snp_stas
+dev.off()
+```
+
+
+
+## 2.2 Get snp in ACRs 5kb region
+```{r}
+# export peaks.fixed.5kb.bed
+library(tidyverse)
+library(RColorBrewer)
+
+get_fixed_peaks <- function(peak_gr, chrom_sizes, window_size = 5000) {
+  peaks.fixed <- peak_gr %>%
+    as.data.frame() %>%
+    dplyr::mutate(width = end - start) %>%
+    dplyr::mutate(
+      center = start + round(width / 2, digits = 0),
+      peak = rownames(.)
+    ) %>%
+    dplyr::left_join(chrom_sizes, by = "seqnames") %>% # 将染色体大小合并到data.frame
+    dplyr::mutate(
+      flank_up = pmax(center - window_size, 1), # 确保不小于0
+      flank_down = pmin(center + window_size, size)
+    ) %>% # 确保不超过染色体长度
+    dplyr::select(seqnames, flank_up, flank_down, strand, center, peak)
+
+  colnames(peaks.fixed) <- c("seqnames", "start", "end", "strand", "centet", "peak")
+  return(peaks.fixed)
+}
+
+
+
+
+Chrs <- c("chr2", "chr5", "chr3", "chrZ", "chr4", "chr6", "chr7", "chr1")
+names(Chrs) <- paste0("chr", 1:8)
+ACRs_Merge.peaks <- Merge.peak.gr@anno
+chrom_sizes <- read.table("/home/shycheng/genome/Schitosoma_jp/reName_chr/sjaV3_Hu/genome_fasta/genome.fa.size")
+colnames(chrom_sizes) <- c("seqnames", "size")
+
+peaks.fixed.5kb <- get_fixed_peaks(ACRs_Merge.peaks, chrom_sizes, window_size = 5000)
+peaks.fixed.1kb <- get_fixed_peaks(ACRs_Merge.peaks, chrom_sizes, window_size = 1000)
+
+rtracklayer::export(file.path(ATACpipe_config$ROOT_DIR, "snp_data/peaks.fixed.5kb.bed"), object = peaks.fixed.5kb, format = "bed")
+rtracklayer::export(file.path(ATACpipe_config$ROOT_DIR, "snp_data/peaks.fixed.1kb.bed"), object = peaks.fixed.1kb, format = "bed")
+```
+
+
+
+
+```{bash}
+bedtools intersect -a /home/shycheng/Projects/ATAC_current/2.Results/Results_202410/snp_data/sjaHqgeno1maf5.snpHigherTEDensityRegion.autosome.recode.vcf.gz -b ~/Projects/ATAC_current/2.Results/Results_202410/snp_data/peaks.fixed.5kb.bed -wa -header > ~/Projects/ATAC_current/2.Results/Results_202410/snp_data/output_ACRs_5kb_snps.vcf
+
+grep -v "^#" output_ACRs_5kb_snps.vcf |awk '{print $1"\t"$2"\t"$3}' > output_ACRs_5kb_snps.tsv
+
+```
+
+
+
+
+
+## 2.3 distribution plot of snp in ACRs 5kb region
+# Fig7D
+```{r}
+library(GenomicRanges)
+
+# 读取简化的表格
+snps_table <- read.table(file.path(ATACpipe_config$ROOT_DIR, "snp_data/output_ACRs_5kb_snps.tsv"), header = FALSE, sep = "\t", col.names = c("chrom", "pos", "tss"))
+
+
+ACRs_submit_gr <- makeGRangesFromDataFrame(peaks.fixed.5kb,
+  keep.extra.columns = F,
+  seqnames.field = "seqnames",
+  start.field = "centet",
+  end.field = "centet",
+  strand.field = "strand"
+)
+
+snps_gr <- makeGRangesFromDataFrame(snps_table,
+  seqnames.field = "chrom",
+  start.field = "pos",
+  end.field = "pos",
+  strand.field = "strand"
+)
+
+# 上下游5kb范围内
+window_size <- 5000
+
+# 扩展 peaks_gr，以便它们包含上游和下游区域
+peaks_gr_expanded <- resize(ACRs_submit_gr, width = 2 * window_size, fix = "center")
+
+
+# 使用 subsetByOverlaps 函数过滤窗口内的 SNP
+snps_gr_filtered <- subsetByOverlaps(snps_gr, peaks_gr_expanded)
+
+# 查找过滤后的 SNP 与扩展后的 peaks_gr 之间的重叠
+overlaps <- findOverlaps(snps_gr_filtered, peaks_gr_expanded)
+
+# 提取与 SNP 对应的 peaks_gr 中的中点
+peaks_centers <- start(ACRs_submit_gr[subjectHits(overlaps)])
+
+# 计算 SNP 位置与 peaks 中点的距离（包括正负值）
+distances <- start(snps_gr_filtered[queryHits(overlaps)]) - peaks_centers
+
+test_data <- as.data.frame(table(distances))
+
+test_data$distances <- as.numeric(as.character(test_data$distances))
+test_data$RelativeFreq <- test_data$Freq / sum(test_data$Freq)
+
+plot_5kbp <- ggplot(test_data, aes(x = distances, y = RelativeFreq)) +
+  geom_point(color = "purple", size = 0.05) + # 添加浅色散点图
+  geom_smooth(method = "loess", se = FALSE, color = "black", size = 1.5, span = 0.3) +
+  geom_line(color = "purple", size = 0.1, alpha = 0.6) +
+  xlab(label = "Distance to ACR summit") +
+  ylab(label = "Relative Freqency(snp)") +
+  ggpubr::theme_pubr(border = T)
+
+pdf(file = file.path(ATACpipe_config$ROOT_DIR, "Fig7D_Distribution_snp_ACRs_5kb.pdf"), width = 8, height = 5)
+plot_5kbp
+dev.off()
+```
+
+
+## 2.4 Find peaks which overlap with selected region
+load ACRs' info
+```{r}
+Merge.peak.count <- read.csv(file.path(ATACpipe_config$ROOT_DIR, "Figure5/Tables/MergePeak_CPM_combinedInfo.tsv"), sep = "\t")
+rownames(Merge.peak.count) <- Merge.peak.count$peak_name
+
+ck <- readRDS("../../2.Results/Results_202410/Cluster_analysis/peak_clusters_kmeans_k8.rds")
+promoter_ids <- stringr::str_split_fixed(rownames(ck$wide.res), "\\|", 2)[, 2]
+
+
+df <- Merge.peak.count[promoter_ids, ]
+df$cluster <- paste0("C", ck$wide.res$cluster)
+```
+
+
+```{r}
+LakeVSMountain_xpclr <- read.table("/home/shycheng/data/others/snp_data/snp_data/LakeVSMountain0.01xpclr_candidata.txt", header = T)
+LakeVSMountain_xpclr$strand <- "*"
+LakeVSMountain_xpclr$chr <- paste0("chr", LakeVSMountain_xpclr$chr)
+
+
+LakeVSMountain_xpclr_gr <- makeGRangesFromDataFrame(LakeVSMountain_xpclr,
+  keep.extra.columns = T,
+  seqnames.field = "chr",
+  start.field = "pos",
+  end.field = "end",
+  strand.field = "strand"
+)
+
+promoters_peaks_info_gr <- makeGRangesFromDataFrame(Merge.peak.count[promoter_ids, ], keep.extra.columns = T)
+
+promoters_peaks_info_gr_anno <- ChIPseeker::annotatePeak(promoters_peaks_info_gr, tssRegion = c(-2000, 2000), TxDb = txdb_sjv3)
+
+hits <- findOverlaps(promoters_peaks_info_gr, LakeVSMountain_xpclr_gr, type = "within")
+
+
+ACRs_overlap_LakeVSmountain <- promoters_peaks_info_gr[unique(queryHits(hits)), ]
+
+# rownames(ID2NAME) <- revID(rownames(ID2NAME))
+
+
+
+
+
+ACRs_overlap_LakeVSmountain$Note <- id2name[ACRs_overlap_LakeVSmountain$geneId, "Note"]
+
+
+lmln_gr <- ACRs_overlap_LakeVSmountain[ACRs_overlap_LakeVSmountain$Note %in% "Similar to Lmln: Leishmanolysin-like peptidase ", ]
+
+
+df <- as.data.frame(ACRs_overlap_LakeVSmountain) # [,c(1:5,7:18,4:6,20,21,23,29:33)]
+writexl::write_xlsx(df, path = file.path(ATACpipe_config$ROOT_DIR, "ACRs_overlap_LakeVSmountain_new.xlsx"))
+
+
+nrow(df)
+```
+
+
+
+
+
+```{r}
+ck$wide.res$peak <- stringr::str_split_fixed(rownames(ck$wide.res), "\\|", 2)[, 2]
+cls_df <- ck$wide.res
+
+add_cls_df <- ACRs_overlap_LakeVSmountain %>%
+  as.data.frame() %>%
+  rownames_to_column(var = "peak") %>%
+  left_join(cls_df)
+
+table(add_cls_df$cluster)
+table(ck$wide.res$cluster)
+```
+
+
+
+
+
+```{r}
+ACRs_snp <- read.table("/home/shycheng/Projects/ATAC_current/2.Results/Results_202410/union_peaks.sjaHqgeno1maf5.snpHigherTEDensityRegion.autosome.recode.vcf", comment.char = "#")
+ACRs_snp <- ACRs_snp[, c(1:8)]
+colnames(ACRs_snp) <- c("chr", "pos", "id", "REF", "ALT", "QUAL", "FILTER", "INFO")
+
+ACRs_snp_gr <- makeGRangesFromDataFrame(ACRs_snp,
+  keep.extra.columns = T,
+  seqnames.field = "chr",
+  start.field = "pos",
+  end.field = "pos",
+  strand.field = "id"
+)
+
+snps_winth_lmln <- ACRs_snp_gr[queryHits(findOverlaps(ACRs_snp_gr, lmln_gr, type = "within")), ]
+
+lmln_snp_df <- as.data.frame(snps_winth_lmln)[, c(1:2, 6:7)]
+colnames(lmln_snp_df) <- c("chr", "pos", "REF", "ALT")
+lmln_snp_df
+```
+
+
+# Fig7F
+```{r}
+# load bigwig files
+bigwigFiles <- list.files("~/Projects/ATAC_current/2.Results/preprocess/filterd_bams/filtered_coverage/Processed/bigWigAverage/", pattern = "bigwig", full.names = T)
+names(bigwigFiles) <- c("Cercariae_average", "Egg_average", "Miracidium_average", "Sporocyst_average")
+# Make a table of bigWigs along with ref genome build
+bigWigs <- read_coldata(bws = bigwigFiles, build = "sjv3") # [c(2:4,1)]
+
+bigWigs$bw_files <- bigWigs$bw_files[c(2:4, 1)]
+bigWigs$bw_sample_names <- names(bigwigFiles)[c(2:4, 1)]
+
+markregions <- as.data.frame(Merge.peak.gr@anno[Merge.peak.gr@anno %over% GRanges("chr3:43873633-43881600")])
+
+# - loci and gene models will be automatically extracted from UCSC genome browser
+t <- track_extract(colData = bigWigs, loci = "chr3:43873633-43881600", gtf = "/home/shycheng/genome/Schitosoma_jp/reName_chr/sjaV3_Hu/annotation/genes.gtf")
+
+
+pdf(file.path(ATACpipe_config$ROOT_DIR, "Fig7F.pdf"), width = 6, height = 5)
+print(mytrack_plot(
+  summary_list = t, groupAutoScale = T,
+  draw_gene_track = T,
+  regions = markregions,
+  boxcol = "grey", boxcolalpha = 0.6,
+  gene_track_height = 1, track_names_to_left = F,
+  col = ArchR::paletteDiscrete(values = c(bigWigs$bw_sample_names, "Peaks")),
+  track_names_pos = 0.1, left_mar = 4,
+  peaks = "~/Projects/ATAC_current/2.Results/Results_202410/phastCons/union_peaks.bed",
+  peaks_track_height = 0.618, peaks_track_names = "Peaks", show_axis = T,
+  layout_ord = c("c", "b", "h", "p", "g"),
+  # bw_par = c(0.5, 4, 0.1, 0)
+))
+dev.off()
+```
+
+

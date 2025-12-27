@@ -1,0 +1,1248 @@
+```{r}
+suppressPackageStartupMessages({
+  library(csaw)
+  library(ggpubr)
+  library(ggsci)
+  library(ChIPseeker)
+  library(clusterProfiler)
+  library(rtracklayer)
+  library(SJDB)
+  library(org.Sjaponicum.eg.db)
+  library(BiocParallel)
+  library(edgeR)
+  library(GenomicFeatures)
+  library(dplyr)
+})
+```
+
+# 1. Merge peaks analysis ----------------------------------------------------
+```{r}
+library(Biostrings)
+# sum(width(peaks))/sum(48838407,26832549,48034102,87648737,45248391,22864860,22146671,90601500) # 4.01%
+TSS <- promoters(txdb_sjv3, upstream = 0, downstream = 0)
+export.bed(TSS, con = "~/Projects/ATAC_current/2.Results/Results_202410/TSS.bed")
+
+get_longest_cdsId <- function(fasta_file = "~/genome/Schitosoma_jp/sjv4_hu/sjaV3.Z_W.cds.update.fa") {
+  cds_db <- readDNAStringSet(fasta_file)
+  names(cds_db) <- gsub(" .*", "", names(cds_db))
+  longest_cds_df <- data.frame(
+    cds_len = width(cds_db),
+    cds_id = names(cds_db),
+    gene_id = gsub("-\\S+", "", names(cds_db))
+  ) %>%
+    dplyr::group_by(gene_id)
+  longest_cds_id <- longest_cds_df %>%
+    dplyr::slice(which.max(cds_len)) %>%
+    .$cds_id
+  return(list(longest_cds_df = longest_cds_df, longest_cds_id = longest_cds_id))
+}
+longest_cds_id <- get_longest_cdsId("~/genome/Schitosoma_jp/sjV3_ncbi/sjaV3.cdsWithAnnottaion.fa")
+
+TSS_2kb <- promoters(txdb_sjv3, upstream = 1000, downstream = 1000)
+export.bed(TSS_2kb[TSS_2kb$tx_name %in% longest_cds_id, ], con = "~/Projects/ATAC_current/2.Results/Results_202410/TSS_2kb_longest_cds.bed")
+
+# export.bed(makeGRangesFromDataFrame(Merge.peak.count),"~/Projects/ATAC_current/2.Results/Results_202410/Merge_GenrichPeaks.bed")
+```
+
+
+
+
+```{r}
+bams <- list.files(ATACpipe_config$BAM_DIR, pattern = "bam$", full.names = T)
+peaks <- read.table(file.path(ATACpipe_config$ROOT_DIR, "union_peaks.bed"), sep = "\t")[1:3]
+colnames(peaks) <- c("chrom", "start", "end")
+peaks <- GRanges(peaks)
+
+standard.chr <- paste0("chr", c(1:7, "Z")) # only use standard chromosomes
+param <- readParam(max.frag = 1000, pe = "both", restrict = standard.chr)
+# count reads in windows
+peak.counts <- regionCounts(bams, peaks, param = param, BPPARAM = MulticoreParam(80))
+
+# Genrich peaks only: filter low abundance peaks
+peak.abundances <- aveLogCPM(asDGEList(peak.counts))
+peak.counts.filt <- peak.counts[peak.abundances > -3, ] # only use peaks logCPM > -3
+# few or no peaks should be removed; modify as desired
+
+binned <- windowCounts(bams, bin = TRUE, width = 10000, param = param, BPPARAM = MulticoreParam(80))
+# NORMALIZATION
+peak.counts.tmm <- peak.counts.filt
+peak.counts.tmm <- normFactors(binned, se.out = peak.counts)
+working.windows <- peak.counts.tmm
+
+region <- data.frame(peaks)
+rownames(region) <- paste0("peak_", rownames(data.frame(peaks)))
+
+working.windows <- readRDS(file.path(runDA_config$ROOT_DIR, "peak.counts.tmm.rds"))
+
+saveRDS(peak.counts.tmm, file = file.path(ATACpipe_config$ROOT_DIR, "peak.counts.tmm.rds"))
+saveRDS(peak.counts.filt, file = file.path(ATACpipe_config$ROOT_DIR, "peak.counts.filt.rds"))
+
+peak.counts_test <- readRDS(file.path(ATACpipe_config$ROOT_DIR, "peak.counts.filt.rds"))
+```
+
+
+
+```{r}
+group_names <- c("Cer", "Egg", "Mir", "Spo")
+
+bamsList <- lapply(group_names, function(x) {
+  bams <- list.files("~/Projects/ATAC_current/2.Results/preprocess/filterd_bams/", pattern = sprintf("%s.*bam$", x), full.names = T)
+  return(bams)
+})
+names(bamsList) <- group_names
+
+genrich_peakList <- lapply(
+  list.files(runDA_config$Peak_DIR, "Peak", full.names = T), function(x) {
+    peak <- read.table(x, sep = "\t")[1:3]
+    colnames(peak) <- c("chrom", "start", "end")
+    peak <- GRanges(peak)
+    return(peak)
+  }
+)
+names(genrich_peakList) <- group_names
+```
+
+## DA design
+```{r}
+working.windows <- readRDS(file.path(runDA_config$ROOT_DIR, "peak.counts.tmm.rds"))
+
+y <- asDGEList(working.windows)
+colnames(y$counts) <- paste0(rep(c("Cercariae", "Egg", "Miracidium", "Sporocyst"), each = 3), "_", rep(c(1:3), 4))
+rownames(y$samples) <- colnames(y$counts)
+y$samples$group <- factor(rep(c("Cercariae", "Egg", "Miracidium", "Sporocyst"), each = 3), levels = c("Egg", "Miracidium", "Sporocyst", "Cercariae"))
+
+design <- model.matrix(~ 0 + group, data = y$samples)
+colnames(design) <- levels(y$samples$group)
+
+y <- estimateDisp(y, design)
+fit <- glmQLFit(y, design, robust = TRUE)
+
+my.contrasts <- makeContrasts(
+  MiracidiumvsEgg = Miracidium - Egg,
+  SporocystvsMiracidium = Sporocyst - Miracidium,
+  CercariaevsSporocyst = Cercariae - Sporocyst,
+  CercariaevsMiracidium = Cercariae - Miracidium,
+  levels = design
+)
+
+
+# qlf.MiracidiumvsEgg <- glmQLFTest(fit, contrast=my.contrasts[,"MiracidiumvsEgg"])
+# qlf.SporocystvsMiracidium <- glmQLFTest(fit, contrast=my.contrasts[,"SporocystvsMiracidium"])
+# qlf.CercariaevsSporocyst <- glmQLFTest(fit, contrast=my.contrasts[,"CercariaevsSporocyst"])
+```
+
+
+# 2. Statistic MA plot ---------------------------------------------------------------
+```{r}
+getFinalDEPeaks <- function(fit, my.contrasts, stage,
+                            FDR.thresh = 0.05,
+                            logFC.thresh = 1,
+                            working.windows = working.windows,
+                            config = run_config,
+                            txdb = txdb_sjv3) {
+  out_Dir <- file.path(config$out_Dir, "Tables")
+  if (!dir.exists(out_Dir)) {
+    dir.create(out_Dir, recursive = T)
+  }
+
+
+  qlf.results <- glmQLFTest(fit, contrast = my.contrasts[, stage])
+
+  All.windows <- working.windows
+  rowData(All.windows) <- cbind(rowData(All.windows), qlf.results$table)
+  # merge nearby windows
+  # up to "tol" distance apart: 500 bp in this case; max merged window width: 5000 bp
+  merged.peaks <- mergeWindows(rowRanges(working.windows), tol = 500L, max.width = 5000L)
+  # summary(width(merged.peaks$region))
+  # should merge some peaks; change as desired
+
+  # use most significant window as statistical representation for p-value and FDR for merged windows
+  tab.best <- getBestTest(merged.peaks$id, qlf.results$table)
+
+  # concatenating all relevant statistical data for final merged windows (no redundant columns)
+  final.merged.peaks <- GRanges(cbind(as.data.frame(merged.peaks$region), qlf.results$table[tab.best$rep.test, -4], tab.best[, -c(7:8)]))
+
+  # sort by FDR
+  final.merged.peaks <- final.merged.peaks[order(final.merged.peaks@elementMetadata$FDR), ]
+  final.merged.peaks.sig <- final.merged.peaks[final.merged.peaks@elementMetadata$FDR < FDR.thresh, ]
+
+  # sort by FDR
+  final.merged.peaks <- final.merged.peaks[order(final.merged.peaks@elementMetadata$FDR), ]
+  final.merged.peaks$sig <- "n.s."
+  final.merged.peaks$sig[final.merged.peaks$FDR < FDR.thresh &
+    final.merged.peaks$logFC > logFC.thresh] <- "increase"
+  final.merged.peaks$sig[final.merged.peaks$FDR < FDR.thresh &
+    final.merged.peaks$logFC < -logFC.thresh] <- "decrease"
+
+  tryCatch(
+    {
+      write.table(final.merged.peaks, file.path(out_Dir, paste0(stage, "_csaw_DA-windows_all.txt")), sep = "\t", quote = F, col.names = T, row.names = F)
+      write.table(final.merged.peaks.sig, file.path(out_Dir, paste0(stage, "_csaw_DA-windows_significant.txt")), sep = "\t", quote = F, col.names = T, row.names = F)
+    },
+    error = function(e) {
+      message(sprintf("Error writing tables for %s: %s", stage, e$message))
+    }
+  )
+
+
+  peakAnno.list <- getDEpeakAnno.list(final.merged.peaks, txdb)
+  MAplot <- MA_plot(final.merged.peaks, stage)
+
+  return(list(
+    final.merged.peaks = final.merged.peaks,
+    peakAnno.list = peakAnno.list,
+    MAplot = MAplot
+  ))
+}
+
+
+getDEpeakAnno.list <- function(final.merged.peaks, txdb = txdb_sjv3) {
+  increase_peaks <- final.merged.peaks[final.merged.peaks$sig == "increase", ]
+  decrease_peaks <- final.merged.peaks[final.merged.peaks$sig == "decrease", ]
+  DE_peaks <- list(
+    increase = increase_peaks,
+    decrease = decrease_peaks
+  )
+  peakAnno.list <- lapply(DE_peaks, annotatePeak,
+    TxDb = txdb, tssRegion = c(-2000, 2000)
+  )
+  return(peakAnno.list)
+}
+
+MA_plot <- function(final.merged.peaks, stage) {
+  # if (!all(c("logCPM", "logFC", "sig") %in% names(final.merged.peaks))) {
+  #   stop("Required columns missing from input data")
+  # }
+  #
+  # Pre-calculate proportions
+  sig_props <- prop.table(table(final.merged.peaks$sig)) * 100
+  test <- sprintf("%s(%.2f%%)", names(sig_props), sig_props)
+  names(test) <- names(sig_props)
+
+  # Define consistent colors
+  sig_colors <- c(
+    "increase" = "#EE0000FF",
+    "n.s." = "grey",
+    "decrease" = "#3B4992FF"
+  )
+
+  p <- ggplot(
+    data = data.frame(final.merged.peaks),
+    aes(
+      x = logCPM, y = logFC,
+      col = factor(sig, levels = names(sig_colors))
+    )
+  ) +
+    # Add density contours first as background
+    stat_density_2d(aes(fill = after_stat(density)),
+      geom = "raster",
+      contour = FALSE,
+      alpha = 0.4
+    ) +
+    scale_fill_gradientn(colors = c(
+      "#FFFFFF", "#FFF7EC", "#FEE8C8", "#FDD49E",
+      "#FDBB84", "#FC8D59", "#EF6548", "#D7301F",
+      "#B30000", "#7F0000"
+    )) +
+    # Add points on top
+    geom_point(size = 0.5, alpha = 0.6) +
+    # Add contour lines
+    geom_density_2d(color = "black", alpha = 0.3, size = 0.5) +
+    scale_color_manual(
+      values = sig_colors,
+      labels = test[c("increase", "n.s.", "decrease")]
+    ) +
+    geom_hline(yintercept = 0, linetype = "dashed", size = 0.8) +
+    labs(col = NULL, fill = "Density") +
+    theme_pubr(legend = "right", base_size = 12, border = T) +
+    theme(
+      legend.text = element_text(colour = "black", size = 12, face = "bold"),
+      legend.justification = c(0.9, 0.9),
+      legend.position = c(0.95, 0.95),
+      legend.key.size = unit(0.8, "cm")
+    ) +
+    xlab("Average ATAC(log2CPM)") +
+    ylab(paste0("Fold change in ", stage, "(log2)")) +
+    guides(fill = "none") # Hide density legend
+
+  return(p)
+}
+```
+
+
+
+## 2.1 MA plot
+# Fig4A
+```{r}
+denisity_theme <- function(p) {
+  p + scale_fill_gradientn(colors = c(
+    "#FFFFFF", "#FFF7EC", "#FEE8C8", "#FDD49E",
+    "#FDBB84", "#FC8D59", "#EF6548", "#D7301F",
+    "#B30000", "#7F0000"
+  )) +
+    # Add contour lines
+    geom_density_2d(color = "black", alpha = 0.3, size = 0.5) +
+    labs(col = NULL, fill = "Density") +
+    theme_pubr(legend = "right", base_size = 12, border = T) +
+    theme(
+      legend.text = element_text(colour = "black", size = 12, face = "bold"),
+      legend.justification = c(0.9, 0.9),
+      legend.position = c(0.95, 0.95),
+      legend.key.size = unit(0.8, "cm")
+    )
+}
+
+Fig4A <- ggarrange(denisity_theme(finalResList$MiracidiumvsEgg$MAplot),
+  denisity_theme(finalResList$SporocystvsMiracidium$MAplot),
+  denisity_theme(finalResList$CercariaevsSporocyst$MAplot),
+  ncol = 1, align = "hv"
+)
+ggsave(file.path(runDA_config$out_Dir, "Fig4A.pdf"), plot = Fig4A, width = 5, height = 12)
+
+Fig4A
+```
+
+
+# Fig4B
+```{r}
+p4 <- plotAnnoBar(finalResList$MiracidiumvsEgg$peakAnno.list) + theme_pubr(border = T, legend = "right", base_size = 12) + theme(axis.ticks = element_blank(), axis.text.y = element_text(angle = -90))
+
+p5 <- plotAnnoBar(finalResList$SporocystvsMiracidium$peakAnno.list) + theme_pubr(border = T, legend = "right", base_size = 12) + theme(axis.ticks = element_blank(), axis.text.y = element_text(angle = -90))
+
+p6 <- plotAnnoBar(finalResList$CercariaevsSporocyst$peakAnno.list) + theme_pubr(border = T, legend = "right", base_size = 12) + theme(axis.ticks = element_blank(), axis.text.y = element_text(angle = -90))
+
+Fig4B <- ggarrange(p4, p5, p6, ncol = 1, align = "hv", common.legend = T, legend = "right")
+ggsave(file.path(runDA_config$out_Dir, "Fig4B.pdf"), plot = Fig4B, width = 7, height = 8.5)
+Fig4B
+```
+
+
+## 2.3 GO enrichment analysis
+
+```{r}
+getDEids_DEpeaks <- function(Promoter.list) {
+  increase <- Promoter.list$increase
+  decrease <- Promoter.list$decrease
+  all <- VennDetail::result(VennDetail::venndetail(
+    list(
+      increase = unique(increase$geneId),
+      decrease = unique(decrease$geneId)
+    )
+  ))
+  increase_id <- as.character(all[all$Subset == "increase", "Detail"])
+  decrease_id <- as.character(all[all$Subset == "decrease", "Detail"])
+  bidirect_id <- as.character(all[all$Subset == "Shared", "Detail"])
+  res <- list(increase_id = increase_id, decrease_id = decrease_id, bidirect_id = bidirect_id)
+}
+
+get_sigDEPromoter <- function(DEpeakAnno.list, FC = 1.5) {
+  sigDEPromoter <- lapply(DEpeakAnno.list,
+    function(DEpeakAnno, DEpeakAnno.names, FC) {
+      res <- as.data.frame(DEpeakAnno) %>%
+        dplyr::mutate(centloc = case_when(
+          width > 200 ~ paste0(seqnames, ":", floor((as.numeric(start) + as.numeric(end) - 200) / 2), "-", floor((as.numeric(start) + as.numeric(end) + 200) / 2)),
+          TRUE ~ paste0(seqnames, ":", start, "-", end)
+        )) %>%
+        filter(abs(logFC) > log2(FC)) %>%
+        filter(annotation == "Promoter (<=1kb)" | annotation == "Promoter (1-2kb)")
+      return(res)
+    },
+    FC = FC
+  )
+  sigDEGeneIds <- getDEids_DEpeaks(sigDEPromoter)
+  return(list(
+    sigDEPromoter = sigDEPromoter,
+    sigDEGeneIds = sigDEGeneIds
+  ))
+}
+```
+
+
+```{r}
+# GO terms enrichment of sigDE promoters between adjacent stage -----------
+generate_GO_heatmap <- function(sigDEPromoter_info.list, out_Dir) {
+  lapply(names(sigDEPromoter_info.list), function(x) {
+    lapply(names(sigDEPromoter_info.list[[x]]$sigDEGeneIds)[1:2], function(i) {
+      tryCatch(
+        {
+          GO_tab <- SJDB::getGO(sigDEPromoter_info.list[[x]]$sigDEGeneIds[[i]], version = "V3")
+          GO_tab <- GO_tab$GO_df %>%
+            group_by(type) %>%
+            top_n(p.adjust, n = -5)
+          test <- data.frame(row.names = GO_tab$Description, `-log10(padjust)` = -log10(GO_tab$p.adjust))
+          anno <- data.frame(row.names = GO_tab$Description, type = factor(GO_tab$type))
+          pheatmap::pheatmap(test,
+            cluster_cols = FALSE, cluster_rows = FALSE, annotation_row = anno,
+            fontsize_row = 18,
+            fontsize_col = 8,
+            cellwidth = 30, cellheight = 20,
+            show_colnames = F,
+            show_rownames = TRUE,
+            legend = TRUE,
+            scale = "none",
+            color = unlist(ifelse(i == "decrease_id",
+              list(colorRampPalette(c("white", "navy"), bias = 1)(100)),
+              list(colorRampPalette(c("white", "firebrick3"), bias = 1)(100))
+            )),
+            filename = file.path(out_Dir, paste0("Fig4C_sigDEpromoter_", x, "_", i, "_GOterms_heatmap.pdf"))
+          )
+        },
+        error = function(e) {
+          message(paste("Error in processing", x, i, ":", e$message))
+        }
+      )
+    })
+  })
+}
+
+export_id_tables <- function(sigDEPromoter_info.list,
+                             out_Dir) {
+  for (x in names(sigDEPromoter_info.list)) {
+    de_list <- sigDEPromoter_info.list[[x]]$sigDEPromoter
+
+    de_list_add <- lapply(de_list, function(i) {
+      i %>% dplyr::mutate(Annotaion = id2name[geneId, "Note"])
+    })
+    names(de_list_add) <- names(de_list)
+    writexl::write_xlsx(
+      x = de_list_add,
+      path = file.path(out_Dir, paste0("sigDEPromoter_", x, ".xlsx")),
+      format_headers = T, col_names = T
+    )
+  }
+}
+
+export_go_tables <- function(sigDEPromoter_info.list, out_Dir) {
+  for (x in names(sigDEPromoter_info.list)) {
+    de_list <- sigDEPromoter_info.list[[x]]$sigDEPromoter
+
+    de_list_add <- lapply(de_list, function(i) {
+      i %>% dplyr::mutate(Annotaion = id2name[geneId, "Note"])
+    })
+    names(de_list_add) <- names(de_list)
+    writexl::write_xlsx(
+      x = de_list_add,
+      path = file.path(out_Dir, paste0("sigDEPromoter_", x, ".xlsx")),
+      format_headers = T, col_names = T
+    )
+  }
+
+  for (x in names(sigDEPromoter_info.list)) {
+    decrease_GO <- SJDB::getGO(sigDEPromoter_info.list[[x]]$sigDEGeneIds$decrease_id, version = "V3", universeIDs = unique(bulk_peaksinfo$geneId))
+    increase_GO <- SJDB::getGO(sigDEPromoter_info.list[[x]]$sigDEGeneIds$increase_id, version = "V3", universeIDs = unique(bulk_peaksinfo$geneId))
+    GO_tab <- list(
+      decrease_GO = if (is.null(decrease_GO$GO_df)) data.frame() else decrease_GO$GO_df,
+      increase_GO = if (is.null(increase_GO$GO_df)) data.frame() else increase_GO$GO_df
+    )
+    writexl::write_xlsx(
+      x = GO_tab,
+      path = file.path(out_Dir, paste0("sigDEPromoter_GOterms_", x, ".xlsx")),
+      format_headers = T, col_names = T
+    )
+  }
+}
+```
+
+
+## run DA pipeline
+```{r}
+runDA_config <- list(
+  ROOT_DIR = "~/Projects/ATAC_current/2.Results/Results_202410/",
+  out_Dir = "~/Projects/ATAC_current/2.Results/Results_202410/DA_results_20241127/",
+  BAM_DIR = "~/Projects/ATAC_current/2.Results/preprocess/filterd_bams/",
+  Peak_DIR = "~/Projects/ATAC_current/2.Results/preprocess/filterd_bams/name_sorted_bams/Genrich/",
+  sjaV3_gtf = "~/genome/Schitosoma_jp/reName_chr/sjaV3_Hu/annotation/genes.gtf"
+)
+
+if (!dir.exists(runDA_config$out_Dir)) {
+  dir.create(runDA_config$out_Dir, showWarnings = F, recursive = T)
+}
+
+
+txdb_sjv3 <- makeTxDbFromGFF(file = runDA_config$sjaV3_gtf)
+```
+
+
+```{r}
+working.windows <- readRDS(file.path(runDA_config$ROOT_DIR, "peak.counts.tmm.rds"))
+
+y <- asDGEList(working.windows)
+colnames(y$counts) <- paste0(rep(c("Cercariae", "Egg", "Miracidium", "Sporocyst"), each = 3), "_", rep(c(1:3), 4))
+rownames(y$samples) <- colnames(y$counts)
+y$samples$group <- factor(rep(c("Cercariae", "Egg", "Miracidium", "Sporocyst"), each = 3), levels = c("Egg", "Miracidium", "Sporocyst", "Cercariae"))
+
+design <- model.matrix(~ 0 + group, data = y$samples)
+colnames(design) <- levels(y$samples$group)
+
+y <- estimateDisp(y, design)
+fit <- glmQLFit(y, design, robust = TRUE)
+```
+
+
+```{r}
+groups <- c("MiracidiumvsEgg", "SporocystvsMiracidium", "CercariaevsSporocyst", "CercariaevsMiracidium")
+
+my.contrasts <- makeContrasts(
+  MiracidiumvsEgg = Miracidium - Egg,
+  SporocystvsMiracidium = Sporocyst - Miracidium,
+  CercariaevsSporocyst = Cercariae - Sporocyst,
+  CercariaevsMiracidium = Cercariae - Miracidium,
+  levels = design
+)
+
+get_final_res <- function(runDA_config, groups) {
+  finalResList <- lapply(groups, getFinalDEPeaks,
+    fit = fit, my.contrasts = my.contrasts,
+    config = runDA_config, working.windows = working.windows, txdb = txdb_sjv3
+  )
+  names(finalResList) <- groups
+
+  sigDEPromoter_info.list <- lapply(finalResList, function(x) {
+    get_sigDEPromoter(x$peakAnno.list)
+  })
+  list(finalResList = finalResList, sigDEPromoter_info.list = sigDEPromoter_info.list)
+}
+
+DA_ResList <- get_final_res(runDA_config, groups)
+
+
+final.merged.peaksList <- lapply(DA_ResList$finalResList, function(x) {
+  annotatePeak(x$final.merged.peaks,
+    TxDb = txdb_sjv3,
+    tssRegion = c(-2000, 2000)
+  )
+})
+
+
+generate_GO_heatmap(DA_ResList$sigDEPromoter_info.list, out_Dir = runDA_config$out_Dir)
+export_go_tables(DA_ResList$sigDEPromoter_info.list, out_Dir = runDA_config$out_Dir)
+export_id_tables(DA_ResList$sigDEPromoter_info.list, out_Dir = runDA_config$out_Dir)
+```
+
+
+
+
+```{r}
+# ATAC-seq/RNA-seq analysis ----------------------------------------------
+library(tximport)
+library(DESeq2)
+
+# RSEM --> DEseq2 ---------------------------------------------------
+rsemdir <- "~/rsem/4stages"
+pattern <- ".genes.results"
+files <- list.files(path = rsemdir, pattern = pattern, recursive = T)
+name <- as.list(basename(files))
+st <- function(x) {
+  y <- unlist(strsplit(x, pattern))[1]
+  return(y)
+}
+sample <- unlist(lapply(name, st))
+filepath <- file.path(rsemdir, files)
+names(filepath) <- sample
+files <- filepath[rownames(rna_pheno)]
+txi.rsem <- tximport(files, type = "rsem", txIn = FALSE, txOut = FALSE, abundanceCol = "TPM")
+
+# Filter ----------------------------------------------------------
+getLength <- function(txi) {
+  txlength <- data.frame(txi$length)
+  idx <- rownames(txlength[apply(txlength, 1, function(x) {
+    all(x > 0)
+  }), ])
+  txi$abundance <- txi$abundance[idx, ]
+  txi$counts <- txi$counts[idx, ]
+  txi$length <- txi$length[idx, ]
+  return(txi)
+}
+
+txi.rsem <- getLength(txi.rsem)
+# pre_genes <- all_gene[!(all_gene %in% stage_specifical)]
+stage_pheno <- data.frame(
+  sample = c(
+    "Egg_1", "Egg_2", "Egg_3", "Mir_1", "Mir_2", "Mir_3",
+    "S1", "S2", "S3", "C1", "C2", "C3"
+  ),
+  condition = c(rep("egg", 3), rep("mir", 3), rep("sporocyst", 3), rep("cercariae", 3))
+)
+stage_pheno$condition <- factor(stage_pheno$condition, levels = c("egg", "mir", "sporocyst", "cercariae"))
+
+stage_pheno <- stage_pheno %>%
+  mutate(cercariae = case_when(
+    condition == "cercariae" ~ "cercariae",
+    TRUE ~ "other"
+  )) %>%
+  mutate(egg = case_when(
+    condition == "egg" ~ "egg",
+    TRUE ~ "other"
+  )) %>%
+  mutate(mir = case_when(
+    condition == "mir" ~ "mir",
+    TRUE ~ "other"
+  )) %>%
+  mutate(sporocyst = case_when(
+    condition == "sporocyst" ~ "sporocyst",
+    TRUE ~ "other"
+  ))
+rownames(stage_pheno) <- stage_pheno$sample
+
+p_cutoff <- 0.05
+FC_cutoff <- log2(5)
+
+# DEseq2 ---------------------------------------------------------
+
+dds <- DESeqDataSetFromTximport(txi = txi.rsem, colData = stage_pheno, design = ~condition)
+dds <- dds[rownames(dds), ]
+dds <- DESeq(dds)
+
+# adjacent stage mRNA difference ----------------------------------------------------------
+
+mRNA_Egg_vs_Mir <- get_mRNA_diff(dds, x = "egg", y = "mir", FC_cutoff = log2(1.5), group = "condition")
+mRNA_Mir_vs_Spo <- get_mRNA_diff(dds, x = "mir", y = "sporocyst", FC_cutoff = log2(1.5), group = "condition")
+mRNA_Spo_vs_Cer <- get_mRNA_diff(dds, x = "sporocyst", y = "cercariae", FC_cutoff = log2(1.5), group = "condition")
+
+```
+
+
+
+
+
+```{r}
+# check gene expression
+larval_gene_tpm <- read.csv("../../2.Results/Results_202410/Figure5/Tables/Larval_gene_TPM.csv", row.names = 1)
+
+colnames(larval_gene_tpm) <- paste0(
+  rep(c("Egg_", "Miracidium_", "Sporocyst_", "Cercariae_"), each = 3),
+  rep(c(1:3), 4)
+)
+
+
+geneExp_larval <- function(ID) {
+  if (is.null(larval_gene_tpm)) {
+    message("larval_gene_tpm is not loaded")
+    larval_gene_tpm <- read.csv("../../2.Results/Results_202410/Figure5/Tables/Larval_gene_TPM.csv", row.names = 1)
+    colnames(larval_gene_tpm) <- paste0(
+      rep(c("Egg_", "Miracidium_", "Sporocyst_", "Cercariae_"), each = 3),
+      rep(c(1:3), 4)
+    )
+  }
+  # check gene expression
+  if (ID %in% rownames(larval_gene_tpm)) {
+    gene_exp <- larval_gene_tpm
+    groups <- factor(rep(c("Egg", "Miracidium", "Sporocyst", "Cercariae"), each = 3),
+      levels = c("Egg", "Miracidium", "Sporocyst", "Cercariae")
+    )
+
+    exp_mat <- gene_exp[ID, ]
+    gene_dat <- data.frame(TPM = as.numeric(exp_mat), Condition = groups)
+    ggbarplot(gene_dat,
+      x = "Condition", y = "TPM", fill = "Condition",
+      add = "mean_se", label = F, lab.vjust = -1.6
+    ) +
+      theme_pubr(x.text.angle = 45, legend = "right") +
+      scale_fill_manual(values = col_pal) +
+      ylab(label = "Expression") +
+      xlab("") +
+      labs(title = gsub("Sjc", "KSF78", ID)) +
+      theme(plot.title = element_text(face = "italic", hjust = 0.5))
+  } else {
+    message(sprintf("Gene %s not found in larval_gene_tpm", ID))
+  }
+}
+```
+
+
+
+# 3 Gene Function Analysis in the Transition 
+
+
+```{r}
+DA_ResList$sigDEPromoter_info.list$MiracidiumvsEgg$sigDEPromoter$increase
+
+
+lapply(DA_ResList$finalResList, function(x) {
+  lapply(x$peakAnno.list, function(i) {
+    dplyr::filter(
+      i@annoStat,
+      Feature %in% c("Promoter (<=1kb)", "Promoter (1-2kb)")
+    ) %>%
+      pull(Frequency) %>%
+      sum()
+  })
+})
+```
+
+
+
+
+```{r}
+library(patchwork)
+# show gene tracks
+
+coverage_info <- load_coverage_info()
+transcript_anno <- rtracklayer::import("~/genome/Schitosoma_jp/reName_chr/sjaV3_Hu/annotation/genes.gtf")
+bulk_peaksinfo <- read.csv(file.path(
+  "~/Projects/ATAC_current/2.Results/Results_202410/",
+  sprintf("Figure5/Tables/MergePeak_%s_combinedInfo.tsv", "CPM")
+), sep = "\t")
+marker_peak <- makeGRangesFromDataFrame(dplyr::select(bulk_peaksinfo, c("seqnames", "start", "end", "peak_name")),
+  keep.extra.columns = T
+)
+
+col_pal <- ArchR::paletteDiscrete(values = sample_order)
+
+chrom_sizes <- read.table("~/genome/Schitosoma_jp/reName_chr/sjaV3_Hu/genome_fasta/genome.fa.size")
+colnames(chrom_sizes) <- c("seqnames", "size")
+```
+
+
+```{r}
+id <- "Sjc_0004199"
+plot_track_gene(
+  coverage_info = coverage_info,
+  sample_order = c("Egg", "Miracidium", "Sporocyst", "Cercariae"),
+  transcript_anno = transcript_anno,
+  marker_peak = marker_peak,
+  chrom_sizes = chrom_sizes,
+  gene_id = id,
+  p_loci = p_loci,
+  col_pal = col_pal
+)
+geneExp_larval(ID = id)
+```
+
+
+```{r}
+id <- "Sjc_0002266"
+plot_track_gene(
+  coverage_info = coverage_info,
+  sample_order = c("Egg", "Miracidium", "Sporocyst", "Cercariae"),
+  transcript_anno = transcript_anno,
+  marker_peak = marker_peak,
+  chrom_sizes = chrom_sizes,
+  gene_id = id,
+  p_loci = p_loci,
+  col_pal = col_pal
+)
+geneExp_larval(ID = id)
+```
+
+
+
+```{r}
+get_nearst_promoter <- function(promoter_df) {
+  if ("distanceToTSS" %in% colnames(promoter_df)) {
+    promoter_df %>%
+      dplyr::group_by(transcriptId) %>%
+      dplyr::top_n(abs(distanceToTSS), n = -1)
+  }
+}
+cds_len <- longest_cds_id$longest_cds_df[, c("cds_len", "cds_id")]
+colnames(cds_len) <- c("cds_length", "transcriptId")
+
+
+get_ATAC_Res <- function(DA_AnnoRes) {
+  get_nearst_promoter(as.data.frame(DA_AnnoRes)) %>%
+    dplyr::left_join(., cds_len) %>%
+    dplyr::group_by(geneId) %>%
+    dplyr::top_n(wt = cds_length, n = 1)
+}
+```
+
+
+
+```{r fig.height=4, fig.width=5, warning=FALSE}
+plot_ATAC_RNA <- function(ATAC_res, RNA_res) {
+  df <- ATAC_res %>%
+    dplyr::select(c("geneId", "logFC")) %>%
+    dplyr::rename(
+      SYMBOL = "geneId",
+      logFC_atac = "logFC"
+    ) %>%
+    dplyr::left_join(., RNA_res %>% as.data.frame() %>%
+      dplyr::select(c("SYMBOL", "log2FoldChange")) %>%
+      dplyr::rename(
+        SYMBOL = "SYMBOL",
+        logFC_mRNA = "log2FoldChange"
+      )) %>%
+    dplyr::mutate(logFC_mRNA = round(-logFC_mRNA, 5)) %>%
+    na.omit()
+
+  # Calculate counts and percentages for each quadrant
+  df$quadrant <- case_when(
+    df$logFC_atac > 1 & df$logFC_mRNA > 1 ~ "Q1",
+    abs(df$logFC_atac) <= 1 & df$logFC_mRNA > 1 ~ "Q2",
+    df$logFC_atac < -1 & df$logFC_mRNA > 1 ~ "Q3",
+    df$logFC_atac > 1 & abs(df$logFC_mRNA) <= 1 ~ "Q4",
+    abs(df$logFC_atac) <= 1 & abs(df$logFC_mRNA) <= 1 ~ "Q5",
+    df$logFC_atac < -1 & abs(df$logFC_mRNA) <= 1 ~ "Q6",
+    df$logFC_atac > 1 & df$logFC_mRNA < -1 ~ "Q7",
+    abs(df$logFC_atac) <= 1 & df$logFC_mRNA < -1 ~ "Q8",
+    df$logFC_atac < -1 & df$logFC_mRNA < -1 ~ "Q9"
+  )
+
+  quad_stats <- df %>%
+    group_by(quadrant) %>%
+    summarise(n = n()) %>%
+    mutate(pct = round(100 * n / sum(n), 1))
+
+  # Create base plot
+  p <- ggscatter(
+    data = df, x = "logFC_atac", y = "logFC_mRNA",
+    add = "reg.line", conf.int = TRUE, size = 0.5,
+    cor.coef = TRUE, cor.method = "pearson",
+    xlab = "log2FoldChange (ATAC-seq)",
+    ylab = "log2FoldChange (mRNA-seq)"
+  ) +
+    ylim(c(-12, 8)) +
+    geom_hline(yintercept = c(-1, 1), linetype = "dashed", color = "blue") +
+    geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "red") +
+    geom_hex(bins = 100) +
+    scale_fill_viridis_c() +
+    theme_bw()
+
+  # Add annotations for each quadrant
+  annotations <- data.frame(
+    x = c(2, 0, -2, 2, 0, -2, 2, 0, -2) * 2.8,
+    y = c(4, 4, 4, 0, 0, 0, -4, -4, -4) * 2,
+    quadrant = c("Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9")
+  )
+
+  annotations <- annotations %>%
+    left_join(quad_stats, by = "quadrant") %>%
+    mutate(label = sprintf("%s\nN=%d(%.1f%%)", quadrant, n, pct))
+  # using a highlight color
+  p <- p + geom_text(data = annotations, aes(x = x, y = y, label = label), size = 3.2, color = "red3")
+
+  return(list(p = p, df = df))
+}
+
+ATAC_res <- get_ATAC_Res(final.merged.peaksList$MiracidiumvsEgg@anno)
+RNA_res <- mRNA_Egg_vs_Mir$Res
+
+
+
+
+p1 <- plot_ATAC_RNA(ATAC_res, RNA_res)
+pdf(file.path(runDA_config$out_Dir, "DA_Analysis_20241218", "DA_ATAC_RNA_scatterplot_egg2mir.pdf"), width = 5, height = 4)
+p1$p + xlim(c(-6.5, 6.5)) + ylim(c(-8, 8))
+dev.off()
+p1$p + xlim(c(-6.5, 6.5)) + ylim(c(-8, 8))
+
+
+
+table(p1$df$quadrant)
+```
+
+```{r}
+filtered_geneIds <- p1$df[p1$df$quadrant %in% c("Q4", "Q1", "Q5", "Q2", "Q6", "Q3"), ]$SYMBOL
+
+RNA_res$log2FoldChange <- -RNA_res$log2FoldChange
+
+p1_filterd <- plot_ATAC_RNA(ATAC_res, RNA_res)
+
+pdf(file.path(runDA_config$out_Dir, "DA_Analysis_20241218", "DA_ATAC_RNA_scatterplot_egg2mir.pdf"), width = 5, height = 4)
+p1$p + xlim(c(-6.5, 6.5)) + ylim(c(-8, 8))
+dev.off()
+
+p1_filterd$p + xlim(c(-6.5, 6.5)) + ylim(c(-8, 8))
+```
+
+
+```{r}
+ATAC_res[ATAC_res$geneId == "Sjc_0007554", ]
+ATAC_res[ATAC_res$logFC > 0, ]
+```
+```{r}
+barplot_gene("Sjc_0005291", larval_gene_tpm, groups)
+```
+
+
+```{r}
+# Function to get GO analysis results for each quadrant
+get_GO_results <- function(p_obj, contrast_name) {
+  g_lst <- split(p_obj$df$SYMBOL, p_obj$df$quadrant)
+
+  GO_cls <- lapply(g_lst, function(x) {
+    GO <- tryCatch(
+      {
+        SJDB::getGO(x)
+      },
+      error = function(e) {
+        sprintf("Error:%s", e)
+        return(NULL)
+      }
+    )
+    GO
+  })
+
+  # Write GO results
+  writexl::write_xlsx(lapply(GO_cls, function(x) as.data.frame(x$GO_df)),
+    path = file.path(
+      runDA_config$out_Dir, "DA_Analysis_20241218",
+      sprintf("DA_ATAC_RNA_GO_%s.xlsx", contrast_name)
+    )
+  )
+
+  # Write gene IDs
+  writexl::write_xlsx(lapply(g_lst, function(x) as.data.frame(id2name[x, ])),
+    path = file.path(
+      runDA_config$out_Dir, "DA_Analysis_20241218",
+      sprintf("DA_ATAC_RNA_GID_%s.xlsx", contrast_name)
+    )
+  )
+  return(list(GO_cls = GO_cls, g_lst = g_lst))
+}
+
+# Run GO analysis for each contrast
+contrasts <- list(
+  egg2mir = p1,
+  mir2spo = p2,
+  spo2cer = p3
+)
+
+DA_res <- lapply(names(contrasts), function(contrast) {
+  get_GO_results(contrasts[[contrast]], contrast)
+})
+
+names(DA_res) <- names(contrasts)
+```
+
+
+
+```{r}
+library(rrvgo)
+revigo <- function(go_res,
+                   n = 50,
+                   p_cutoff = 0.05,
+                   orgdb = "org.Sjaponicum.eg.db") {
+  res <- lapply(c("BP", "CC", "MF"), function(ont) {
+    # Initialize default return values
+    reducedTerms <- NULL
+    bp_top <- NULL
+
+    # Check if GOList exists and has the ontology
+    if (!is.null(go_res$GOList) && !is.null(go_res$GOList[[ont]])) {
+      bp <- as.data.frame(go_res$GOList[[ont]])
+
+      if (nrow(bp) >= 1) {
+        bp_top <- filter(bp, p.adjust < p_cutoff)
+
+        if (nrow(bp_top) > 0) {
+          tryCatch(
+            {
+              simMatrix <- calculateSimMatrix(bp_top$ID,
+                keytype = "GENEID",
+                orgdb = orgdb,
+                ont = ont,
+                method = "Rel"
+              )
+
+              scores <- setNames(-log10(bp_top$qvalue), bp_top$ID)
+              reducedTerms <- reduceSimMatrix(simMatrix,
+                scores,
+                threshold = 0.7,
+                keytype = "GENEID",
+                orgdb = orgdb
+              )
+
+              bp_top <- bp_top[bp_top$ID %in% reducedTerms$parent, ]
+              bp_top <- top_n(bp_top, n, -p.adjust)
+            },
+            error = function(e) {
+              message(sprintf("Error in %s: %s", ont, e$message))
+            }
+          )
+        }
+      }
+    } else {
+      message(sprintf("No GO terms found for ontology: %s", ont))
+    }
+
+    return(list(reducedTerms = reducedTerms, bp_top = bp_top))
+  })
+  names(res) <- c("BP", "CC", "MF")
+  return(res)
+}
+GO_res <- lapply(DA_res, function(stg) {
+  lapply(stg$GO_cls, revigo)
+})
+
+saveRDS(GO_res, "../../2.Results/Results_202410/DA_results_20241127/DA_Analysis_20241218/GO_res.rds")
+```
+
+
+```{r fig.height=3, fig.width=6}
+self_treemapPlot <- function(reducedTerms, size = "score", title = "",
+                             palette = scales::alpha(ArchR::paletteDiscrete(unique(reducedTerms$parent)), alpha = 0.3),
+                             ...) {
+  if (!all(sapply(c("treemap"), requireNamespace, quietly = TRUE))) {
+    stop("Package treemap and/or its dependencies not available. ",
+      "Consider installing it before using this function.",
+      call. = FALSE
+    )
+  }
+  treemap::treemap(reducedTerms,
+    index = c("parentTerm", "term"),
+    vSize = size, type = "index", title = title, palette = palette,
+    fontcolor.labels = c("#FFFFFFDD", "#00000080"), bg.labels = 0,
+    border.col = "#00000080", ...
+  )
+}
+pdf("../../2.Results/Results_202410/DA_results_20241127/DA_Analysis_20241218/GOres_egg2mir_Q1_MF.pdf", width = 6, height = 2.2)
+self_treemapPlot(GO_res$egg2mir$Q1$MF$reducedTerms)
+dev.off()
+pdf("../../2.Results/Results_202410/DA_results_20241127/DA_Analysis_20241218/GOres_egg2mir_Q4_BP.pdf", width = 6, height = 1.5)
+self_treemapPlot(GO_res$egg2mir$Q4$BP$reducedTerms)
+dev.off()
+pdf("../../2.Results/Results_202410/DA_results_20241127/DA_Analysis_20241218/GOres_egg2mir_Q7_BP.pdf", width = 6, height = 3)
+self_treemapPlot(GO_res$egg2mir$Q7$BP$reducedTerms)
+dev.off()
+```
+
+```{r}
+self_treemapPlot <- function(reducedTerms, size = "score", title = "",
+                             palette = scales::alpha(ArchR::paletteDiscrete(unique(reducedTerms$parent)), alpha = 0.3),
+                             ...) {
+  if (!all(sapply(c("treemap"), requireNamespace, quietly = TRUE))) {
+    stop("Package treemap and/or its dependencies not available. ",
+      "Consider installing it before using this function.",
+      call. = FALSE
+    )
+  }
+  treemap::treemap(reducedTerms,
+    index = c("parentTerm", "term"),
+    vSize = size, type = "index", title = title, palette = palette,
+    fontcolor.labels = c("#FFFFFFDD", "#00000080"), bg.labels = 0,
+    border.col = "#00000080", ...
+  )
+}
+require(grid)
+grid.newpage()
+
+data(business)
+numVars <- c("turnover", "turnover.prev", "employees", "employees.prev")
+
+pushViewport(viewport(layout = grid.layout(length(numVars), 1)))
+do_treemap <- function(ind) {
+  vp <- viewport(layout.pos.col = 1, layout.pos.row = ind)
+  treemap(business,
+    index = c("NACE1", "NACE2"), vSize = numVars[ind],
+    type = "index", vp = vp
+  )
+  upViewport(2) # Needed in version 2.0.1 due to bug. Not needed in later versions (i.e. github)
+}
+
+lapply(seq_along(numVars), do_treemap)
+
+
+
+
+
+create_combined_treemaps <- function(GO_res, stg, output_file, width = 10, height = 10, fontsize.title = 10) {
+  # Create PDF with specific dimensions
+  pdf(output_file, width = width, height = height)
+
+  # Set up grid layout with smaller margins
+  grid.newpage()
+  pushViewport(viewport(
+    layout = grid.layout(3, 3,
+      widths = unit(rep(0.1, 3), "null"),
+      heights = unit(rep(0.1, 3), "null")
+    ),
+    gp = gpar(fontsize = 10)
+  ))
+
+  GO_res <- GO_res[[stg]][c(3, 2, 1, 6, 5, 4, 9, 8, 7)]
+  # Plot each quadrant
+  clusters <- names(GO_res)
+  for (i in 1:9) {
+    # Calculate row and column positions
+    row <- ceiling(i / 3)
+    col <- ((i - 1) %% 3) + 1
+
+    # Create viewport for this plot with minimal margins
+    vp <- viewport(
+      layout.pos.row = row,
+      layout.pos.col = col,
+      width = 1.05, # Reduced from 1 to 0.9 to create margins
+      height = 1.05, # Reduced from 1 to 0.9 to create margins
+      # Add margin parameters
+      just = c("center", "center")
+    )
+    pushViewport(vp)
+
+    # Create title based on quadrant number
+    quadrant_title <- paste0("Quadrant ", clusters[i])
+    if (i <= length(clusters)) {
+      x <- GO_res[[clusters[i]]]
+
+      # Try to plot available ontology (BP, MF, or CC)
+      tryCatch(
+        {
+          if (!is.null(x$BP$reducedTerms)) {
+            treemap::treemap(x$BP$reducedTerms,
+              index = c("parentTerm", "term"),
+              vSize = "score",
+              type = "index",
+              title = quadrant_title,
+              palette = scales::alpha(ArchR::paletteDiscrete(unique(x$BP$reducedTerms$parent)), 0.3),
+              fontcolor.labels = c("#FFFFFFDD", "#00000080"),
+              bg.labels = 0,
+              border.col = "#00000080", border.lwds = 0.1,
+              vp = current.viewport(),
+              aspRatio = 1, # Force square aspect ratio
+              fontsize.title = fontsize.title,
+              fontsize.labels = c(12, 8)
+            )
+          } else if (!is.null(x$MF$reducedTerms)) {
+            treemap::treemap(x$MF$reducedTerms,
+              index = c("parentTerm", "term"),
+              vSize = "score",
+              type = "index",
+              title = quadrant_title, border.lwds = 0.1,
+              palette = scales::alpha(ArchR::paletteDiscrete(unique(x$MF$reducedTerms$parent)), 0.3),
+              fontcolor.labels = c("#FFFFFFDD", "#00000080"),
+              bg.labels = 0,
+              border.col = "#00000080",
+              vp = current.viewport(),
+              aspRatio = 1,
+              fontsize.title = fontsize.title,
+              fontsize.labels = c(12, 8)
+            )
+          } else if (!is.null(x$CC$reducedTerms)) {
+            treemap::treemap(x$CC$reducedTerms,
+              index = c("parentTerm", "term"),
+              vSize = "score",
+              type = "index",
+              title = quadrant_title,
+              border.lwds = 0.1,
+              palette = scales::alpha(ArchR::paletteDiscrete(unique(x$CC$reducedTerms$parent)), 0.3),
+              fontcolor.labels = c("#FFFFFFDD", "#00000080"),
+              bg.labels = 0,
+              border.col = "#00000080",
+              vp = current.viewport(),
+              aspRatio = 1,
+              fontsize.title = fontsize.title,
+              fontsize.labels = c(12, 8)
+            )
+          } else {
+            # Empty plot with title and scaled size
+            pushViewport(viewport(width = 0.9, height = 0.9))
+            grid.rect(gp = gpar(fill = "grey95"))
+            grid.text(quadrant_title,
+              y = 0.9,
+              gp = gpar(fontsize = fontsize.title)
+            )
+            grid.text("No significant terms",
+              y = 0.5,
+              gp = gpar(fontsize = 12)
+            )
+            popViewport()
+          }
+        },
+        error = function(e) {
+          # Error plot with title and scaled size
+          pushViewport(viewport(width = 0.9, height = 0.9))
+          grid.rect(gp = gpar(fill = "grey95"))
+          grid.text(quadrant_title,
+            y = 0.9,
+            gp = gpar(fontsize = 14)
+          )
+          grid.text(paste("Error:", e$message),
+            y = 0.5,
+            gp = gpar(fontsize = 12)
+          )
+          popViewport()
+        }
+      )
+    } else {
+      # Empty panel with title and scaled size
+      pushViewport(viewport(width = 0.9, height = 0.9))
+      grid.rect(gp = gpar(fill = "grey95"))
+      grid.text(quadrant_title,
+        y = 0.9,
+        gp = gpar(fontsize = 14)
+      )
+      grid.text("No data",
+        y = 0.5,
+        gp = gpar(fontsize = 12)
+      )
+      popViewport()
+    }
+
+    popViewport()
+  }
+
+  # # Add main title for the entire plot
+  # pushViewport(viewport(y = 0.98))
+  # grid.text(paste("GO Terms Analysis -", stg),
+  #           gp = gpar(fontsize = 16, fontface = "bold"))
+  # popViewport()
+
+  dev.off()
+}
+
+# Usage example:
+create_combined_treemaps(
+  GO_res,
+  "egg2mir",
+  "../../2.Results/Results_202410/DA_results_20241127/DA_Analysis_20241218/combined_treemaps_egg2mir.pdf", 7.5, 7.5, 12
+)
+
+
+create_combined_treemaps(
+  GO_res,
+  "mir2spo",
+  "../../2.Results/Results_202410/DA_results_20241127/DA_Analysis_20241218/combined_treemaps_mir2spo.pdf", 7.5, 7.5, 12
+)
+
+create_combined_treemaps(
+  GO_res,
+  "spo2cer",
+  "../../2.Results/Results_202410/DA_results_20241127/DA_Analysis_20241218/combined_treemaps_spo2cer.pdf", 7.5, 7.5, 12
+)
+```
+
+
+```{r fig.height=4, fig.width=5, warning=FALSE}
+ATAC_res <- get_ATAC_Res(final.merged.peaksList$SporocystvsMiracidium@anno)
+RNA_res <- mRNA_Mir_vs_Spo$Res
+
+p2 <- plot_ATAC_RNA(ATAC_res, RNA_res)
+
+pdf(file.path(runDA_config$out_Dir, "DA_Analysis_20241218", "DA_ATAC_RNA_scatterplot_mir2spo.pdf"), width = 5, height = 4)
+p2$p + xlim(c(-7.5, 7.5)) + ylim(c(-12, 12))
+dev.off()
+p2$p + xlim(c(-7.5, 7.5)) + ylim(c(-12, 12))
+```
+
+
+```{r fig.height=4, fig.width=5, warning=FALSE}
+ATAC_res <- get_ATAC_Res(final.merged.peaksList$CercariaevsSporocyst@anno)
+RNA_res <- mRNA_Spo_vs_Cer$Res
+
+p3 <- plot_ATAC_RNA(ATAC_res, RNA_res)
+
+pdf(file.path(runDA_config$out_Dir, "DA_Analysis_20241218", "DA_ATAC_RNA_scatterplot_spo2cer.pdf"), width = 5, height = 4)
+p3$p + xlim(c(-7.5, 7.5)) + ylim(c(-12, 12))
+dev.off()
+p3$p + xlim(c(-7.5, 7.5)) + ylim(c(-12, 12))
+```
+
+
+## export circos bed
+```{r}
+get_circos_bed <- function(stage, output_dir) {
+  if (!dir.exists(output_dir)) {
+    dir.create(output_dir, recursive = T)
+  }
+
+  Merge_peak <- cbind(region, data.frame(Counts = rowMeans(y$counts[, grepl(stage, colnames(y$counts))])))
+  circos.bed <- Merge_peak[order(Merge_peak$seqnames, Merge_peak$start), ] %>%
+    dplyr::select(seqnames, start, end, Counts)
+
+  message(sprintf("Writing %s circos bed file to %s", stage, output_dir))
+  write.table(circos.bed, file = file.path(output_dir, paste0(stage, "_circos.bed")), row.names = F, col.names = F, quote = F, sep = "\t")
+}
+
+lapply(c("Egg", "Miracidium", "Sporocyst", "Cercariae"), get_circos_bed, output_dir = "../../2.Results/Results_202410/DA_results_20241127/DA_Analysis_20241218/")
+```
